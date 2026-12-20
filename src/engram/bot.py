@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -11,12 +12,15 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from weakref import WeakValueDictionary
 
-from anthropic import Anthropic
+import httpx
+from anthropic import Anthropic, DefaultHttpxClient
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -25,6 +29,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 from . import gitsafe, pending_store
 from .config import DEFAULT_CATEGORY, ENTITY_TYPE_FOLDERS, Config, load_config
@@ -161,9 +166,11 @@ class _ReviewItem:
 
 
 class BotState:
-    def __init__(self, config: Config, state_dir: Path | None = None):
+    def __init__(
+        self, config: Config, state_dir: Path | None = None, *, anthropic: Anthropic | None = None
+    ):
         self.config = config
-        self.anthropic = Anthropic(api_key=config.anthropic_api_key)
+        self.anthropic = anthropic or Anthropic(api_key=config.anthropic_api_key)
         self._vault_index: VaultIndex = VaultIndex()
         self._vault_loaded_at: float = 0.0
         self._media_groups: dict[str, _GroupBuffer] = {}
@@ -177,9 +184,10 @@ class BotState:
         self.entities = asyncio.Queue()
         self.receipts = asyncio.Queue()
         self.ready = asyncio.Event()
-        self.receipt_lock = asyncio.Lock()
+        self._receipt_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.writer = asyncio.Lock()
         self.media_slots = asyncio.Semaphore(3)
+        self.fetch_slots = asyncio.Semaphore(3)
         embedder = OpenAIEmbedder(api_key=config.openai_api_key) if config.openai_api_key else None
         self.dirty: set[Path] = set()
         self.index_ready = asyncio.Event()
@@ -190,6 +198,10 @@ class BotState:
             ignore_dirs=self.ignore_dirs,
             db_path=state_dir / "embeddings.db" if state_dir else None,
         )
+
+    def receipt_lock(self, token: str) -> asyncio.Lock:
+        # A receipt and its edits must stay ordered. Other captures can proceed.
+        return self._receipt_locks.setdefault(token, asyncio.Lock())
 
     @property
     def _pending_path(self) -> Path | None:
@@ -492,6 +504,25 @@ def _copy_attachments(files: list[Path], target: Path, token: str) -> list[str]:
     return names
 
 
+async def _fetch_sources(state: BotState, urls: list[str]) -> dict[str, str]:
+    async def fetch(url: str) -> dict[str, str]:
+        async with state.fetch_slots:
+            return await asyncio.to_thread(fetch_urls, [url])
+
+    batches = await asyncio.gather(*(fetch(url) for url in urls[:5]))
+    return {url: body for batch in batches for url, body in batch.items()}
+
+
+async def _duplicate(state: BotState, title: str | None, body: str) -> Path | None:
+    try:
+        return await asyncio.to_thread(
+            find_semantic_duplicate, state._semantic_index, state.anthropic, title, body
+        )
+    except Exception:
+        log.exception("Semantic lookup unavailable")
+        return None
+
+
 async def _process_messages(
     state: BotState,
     messages: list[Message],
@@ -554,14 +585,23 @@ async def _process_messages(
     related, tags = [], []
     source_type = "image" if photos else "other"
     review_pending = True
+    candidate = None
+    brief = False
     if raw_text.strip() and not private:
-        fetched = (
-            await asyncio.to_thread(fetch_urls, urls[:5])
-            if urls and (messages or replace_path)
-            else {}
+        fetched = await _fetch_sources(state, urls) if urls else {}
+        brief = (
+            not (redo or replace_path or urls or photos or pending_files or extra_text)
+            and not state.config.folder_first
+            and len(messages) == 1
+            and messages[0].text == raw_text
+            and not (forward_info or _extract_forward_info(messages))
+            and len(raw_text) <= 280
+            and raw_text.isprintable()
+            and not re.search(r"www\.|://|[<>\[\]`{}#]", raw_text, re.IGNORECASE)
+            and len(re.findall(r"[.!?。！？]+(?:\s|$)", raw_text)) <= 2
         )
         index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
-        enrichment = await asyncio.to_thread(
+        request = asyncio.to_thread(
             enrich_note,
             raw_text,
             index,
@@ -569,7 +609,14 @@ async def _process_messages(
             fetched,
             state.config.categories,
             redo=redo,
+            brief=brief,
         )
+        if brief:
+            # The entire note is known before the title is generated. Only suggest
+            # matches here. Automatic merges still require an exact URL.
+            enrichment, candidate = await asyncio.gather(request, _duplicate(state, None, raw_text))
+        else:
+            enrichment = await request
         failed = enrichment.failed
         if failed and replace_path:
             raise RuntimeError("Enrichment unavailable, previous note retained")
@@ -587,21 +634,16 @@ async def _process_messages(
     if forced_folder is not None:
         folder = forced_folder
 
-    candidate = None
     if (
-        not private
+        not brief
+        and not private
         and not failed
         and not redo
         and not replace_path
         and body_text.strip()
         and not any(state.vault_index().find_by_url(u) for u in urls)
     ):
-        try:
-            candidate = await asyncio.to_thread(
-                find_semantic_duplicate, state._semantic_index, state.anthropic, title, body_text
-            )
-        except Exception:
-            log.exception("Semantic lookup unavailable")
+        candidate = await _duplicate(state, title, body_text)
 
     async with state.writer:
         existing = replace_path
@@ -893,7 +935,7 @@ class CaptureQueue(asyncio.Queue):
 
 
 async def _receipt(state: BotState, tg: Bot, token: str) -> None:
-    async with state.receipt_lock:
+    async with state.receipt_lock(token):
         job = state.journal.job(token)
         if (
             job["receipt"]
@@ -931,7 +973,7 @@ async def _receipt_worker(state: BotState, tg: Bot) -> None:
 async def _progress(
     state: BotState, tg: Bot, token: str, text: str, keyboard: InlineKeyboardMarkup | None = None
 ) -> None:
-    async with state.receipt_lock:
+    async with state.receipt_lock(token):
         job = state.journal.job(token)
         kwargs = {
             "chat_id": job["chat"],
@@ -1116,9 +1158,12 @@ async def _capture_worker(state: BotState, tg: Bot) -> None:
             message = _error_message(exc)
             token = job["token"]
             if job["status"] == "notify":
-                state.journal.schedule(
-                    token, "notify", delay=min(300, 2 ** min(job["attempts"], 8))
-                )
+                delay = 2 ** min(job["attempts"], 8)
+                if isinstance(exc, RetryAfter):
+                    wait = exc.retry_after
+                    seconds = wait.total_seconds() if isinstance(wait, timedelta) else wait
+                    delay = max(delay, seconds + 0.5)
+                state.journal.schedule(token, "notify", delay=delay)
             elif job["attempts"] < 2 and not isinstance(exc, (Conflict, ValueError)):
                 state.journal.schedule(token, "queued", delay=2 ** job["attempts"])
             else:
@@ -1913,7 +1958,14 @@ def main() -> None:
     _attach_file_logging(log_path)
     log.info("Logging to file: %s", log_path)
     state_dir = Path(os.environ.get("ENGRAM_STATE_DIR", DEFAULT_STATE_DIR)).expanduser()
-    state = BotState(config, state_dir=state_dir)
+    limits = httpx.Limits(max_connections=256, max_keepalive_connections=16, keepalive_expiry=60)
+    state = BotState(
+        config,
+        state_dir=state_dir,
+        anthropic=Anthropic(
+            api_key=config.anthropic_api_key, http_client=DefaultHttpxClient(limits=limits)
+        ),
+    )
     state._vault_index = scan_vault(config.base_dir, state.ignore_dirs)
     state._vault_loaded_at = time.time()
 
@@ -1928,6 +1980,13 @@ def main() -> None:
     app = (
         Application.builder()
         .token(config.telegram_token)
+        .request(HTTPXRequest(connect_timeout=3, httpx_kwargs={"limits": limits}))
+        .get_updates_request(
+            HTTPXRequest(
+                connect_timeout=3,
+                httpx_kwargs={"limits": httpx.Limits(max_connections=1, keepalive_expiry=60)},
+            )
+        )
         .update_queue(CaptureQueue(state))
         .post_init(start)
         .post_stop(stop)
@@ -1984,7 +2043,12 @@ def main() -> None:
         config.categories,
         "enabled" if config.openai_api_key else "disabled",
     )
-    app.run_polling(allowed_updates=["message", "callback_query"])
+    app.run_polling(
+        allowed_updates=["message", "callback_query"],
+        bootstrap_retries=5,
+        drop_pending_updates=False,
+        timeout=45,
+    )
 
 
 if __name__ == "__main__":

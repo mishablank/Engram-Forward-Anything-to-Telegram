@@ -1,15 +1,210 @@
 import asyncio
+import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from telegram import Update
+from telegram.error import RetryAfter, TimedOut
 
 from engram import bot
 from engram.config import Config
 from engram.linker import Enrichment
 from tests.test_pending_store import _stub_bot
+
+
+def model_reply(text: str) -> SimpleNamespace:
+    return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)])
+
+
+async def test_short_text_keeps_facts_and_overlaps_search(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    state._vault_index.titles = ["Distance Log"]
+    source = "В субботу планирую пробежать 5 км по набережной."
+    rendezvous = threading.Barrier(2, timeout=2)
+    state._semantic_index.embedder = MagicMock()
+
+    def metadata(**kwargs) -> SimpleNamespace:
+        rendezvous.wait()
+        return model_reply(
+            '{"folder":"Health","confidence":"high","title":"План пробежки на 5 км в субботу",'
+            '"tags":"бег план","related":[1]}'
+        )
+
+    def search(index, model, title, body) -> None:
+        rendezvous.wait()
+        assert body == source
+
+    lookup = MagicMock(side_effect=search)
+    monkeypatch.setattr(bot, "find_semantic_duplicate", lookup)
+    state.anthropic.messages.create.side_effect = metadata
+    path, _ = await bot._process_messages(state, [update(client(), 1, source).message])
+    saved = path.read_text()
+    assert path.parent.name == "Health"
+    assert f"- {source}" in saved and "[[Distance Log]]" in saved
+    assert "#бег #план" in saved and "review: pending" not in saved
+    lookup.assert_called_once()
+    assert lookup.call_args.args[-1] == source
+    state.anthropic.messages.create.assert_called_once()
+    request = state.anthropic.messages.create.call_args.kwargs
+    assert request["model"] == "claude-sonnet-4-6"
+    assert request["output_config"]["format"]["type"] == "json_schema"
+    assert request["max_tokens"] <= 256 and "Distance Log" in str(request)
+
+
+async def test_brief_prompt_filters_irrelevant_tags_and_capture_times(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    title = "2026-12-20 10-30 Field notebook"
+    state._vault_index.titles = [title]
+    state._vault_index.tags = ["notebook", "gear-count", "library", "field-notebook"]
+    state.anthropic.messages.create.return_value = model_reply(
+        '{"folder":"Other","confidence":"low","title":"Field notebook has 96 blank pages",'
+        '"tags":"field-notebook stationery","related":[1]}'
+    )
+    msg = update(client(), 1, "The field notebook has 96 pages.").message
+    path, _ = await bot._process_messages(state, [msg])
+    prompt = state.anthropic.messages.create.call_args.kwargs["system"]
+    assert "field-notebook" in prompt and "Field notebook" in prompt
+    assert "gear-count" not in prompt and "library" not in prompt
+    assert "2026-12-20" not in prompt and f"[[{title}]]" in path.read_text()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {"related": [999]},
+        {"related": [True]},
+        {"tags": "tag\n#injected"},
+        {"tags": ""},
+        {"folder": "No folder"},
+        {"title": ""},
+        {"tags": []},
+        {"confidence": "certain"},
+    ],
+)
+async def test_invalid_metadata_uses_full_enrichment(
+    tmp_path: Path, monkeypatch, bad: dict | None
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    fields = {
+        "folder": "AI",
+        "confidence": "high",
+        "title": "Valid title",
+        "tags": "tag",
+        "related": [],
+    }
+    state.anthropic.messages.create.side_effect = [
+        model_reply("invalid" if bad is None else json.dumps(fields | bad)),
+        model_reply(
+            '{"title":"Safe result","folder":"AI","confidence":"high",'
+            '"summary":"- Full summary","tags":["test"]}'
+        ),
+    ]
+    msg = update(client(), 2, "The model scored 94 percent.").message
+    path, _ = await bot._process_messages(state, [msg])
+    assert "Full summary" in path.read_text()
+    assert path.parent.name == "AI"
+    assert state.anthropic.messages.create.call_count == 2
+
+
+async def test_brief_review_on_ambiguous_input_and_lookup_outage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot, "find_semantic_duplicate", MagicMock(side_effect=OSError))
+    state.anthropic.messages.create.return_value = model_reply(
+        '{"folder":"Reading","confidence":"low","title":"An evening note on chapter four",'
+        '"tags":"books reading","related":[]}'
+    )
+    msg = update(client(), 3, "Maybe chapter 4 tonight.").message
+    path, _ = await bot._process_messages(state, [msg])
+    assert "review: pending" in path.read_text() and path.parent.name == "Other"
+    assert "Maybe chapter 4 tonight." in path.read_text()
+    assert "#books #reading" in path.read_text()
+    assert not state.journal.db.execute("SELECT fallback FROM operations").fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "https://example.org/a",
+        "www.example.org",
+        "long " * 80,
+        "First line\nSecond line",
+        "![[embed]]",
+        "A. B. C. D. E.",
+    ],
+)
+async def test_rich_sources_keep_full_enrichment(
+    tmp_path: Path, monkeypatch, source: str
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot, "fetch_urls", lambda urls: {})
+    state.anthropic.messages.create.return_value = model_reply(
+        '{"title":"Full result","summary":"- Full summary","folder":"AI","confidence":"high"}'
+    )
+    await bot._process_messages(state, [update(client(), 1, source).message])
+    state.anthropic.messages.create.assert_called_once()
+    assert state.anthropic.messages.create.call_args.kwargs["max_tokens"] == 4000
+
+
+async def test_multiple_urls_overlap_with_order_and_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    urls = [f"https://example.org/{i}" for i in range(6)]
+    rendezvous = threading.Barrier(3, timeout=2)
+
+    def fetch(batch: list[str]) -> dict[str, str]:
+        assert len(batch) == 1
+        if batch[0] in urls[:3]:
+            rendezvous.wait()
+        return {batch[0]: "page"}
+
+    monkeypatch.setattr(bot, "fetch_urls", fetch)
+    ai = MagicMock(return_value=Enrichment("Article", "summary", [], []))
+    monkeypatch.setattr(bot, "enrich_note", ai)
+    await bot._process_messages(state, [update(client(), 1, " ".join(urls)).message])
+    assert list(ai.call_args.args[3]) == urls[:5]
+
+
+async def test_private_short_note_never_starts_lookup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    state.ignore_dirs = ("Personal",)
+    lookup = MagicMock()
+    monkeypatch.setattr(bot, "find_semantic_duplicate", lookup)
+    msg = update(client(), 1, "Dinner at 7 tonight.").message
+    path, _ = await bot._process_messages(state, [msg], forced_folder="Personal")
+    assert msg.text in path.read_text()
+    lookup.assert_not_called()
+    state.anthropic.messages.create.assert_not_called()
+
+
+async def test_brief_match_suggests_without_overwriting(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    previous = state.config.base_dir / "AI" / "Earlier.md"
+    previous.parent.mkdir(parents=True)
+    previous.write_text("Original")
+    monkeypatch.setattr(bot, "find_semantic_duplicate", lambda *args: previous)
+    state.anthropic.messages.create.return_value = model_reply(
+        '{"folder":"AI","confidence":"high","title":"The new score for the model",'
+        '"tags":"model","related":[]}'
+    )
+    msg = update(client(), 1, "The benchmark score was 79.").message
+    path, _ = await bot._process_messages(state, [msg])
+    assert previous.read_text() == "Original"
+    assert "review: pending" in path.read_text() and "[[Earlier]]" in path.read_text()
 
 
 def make_state(root: Path, monkeypatch) -> bot.BotState:
@@ -49,6 +244,132 @@ async def drain(state: bot.BotState) -> None:
             "SELECT count(*) FROM jobs WHERE status IN ('queued','running','notify')"
         ).fetchone()[0]:
             await asyncio.sleep(0.01)
+
+
+async def test_polling_retries_startup_without_dropping_updates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot, "load_config", lambda: state.config)
+    monkeypatch.setattr(bot, "_attach_file_logging", lambda path: None)
+    monkeypatch.setenv("ENGRAM_STATE_DIR", str(tmp_path / "service"))
+    requests = []
+    polling = {}
+    run = bot.Application.run_polling
+
+    def poll(app, **kwargs) -> None:
+        polling.update(kwargs)
+        loop = asyncio.get_event_loop()
+        loop.call_later(0.1, app.stop_running)
+        run(app, stop_signals=None, **kwargs)
+
+    async def respond(
+        self, url, method, request_data=None, **kwargs
+    ) -> tuple[int, bytes]:
+        endpoint = url.rsplit("/", 1)[-1]
+        requests.append(endpoint)
+        if endpoint in ("getMe", "deleteWebhook") and requests.count(endpoint) == 1:
+            raise TimedOut
+        if endpoint == "getMe":
+            result = {
+                "id": 123,
+                "first_name": "Test",
+                "is_bot": True,
+                "username": "testbot",
+            }
+        elif endpoint == "deleteWebhook":
+            result = True
+        else:
+            assert endpoint == "getUpdates"
+            if request_data.parameters.get("timeout"):
+                await asyncio.sleep(1)
+            result = []
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    def start() -> None:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+        try:
+            bot.main()
+        finally:
+            asyncio.set_event_loop(None)
+
+    monkeypatch.setattr(bot.Application, "run_polling", poll)
+    monkeypatch.setattr(bot.HTTPXRequest, "do_request", respond)
+    await asyncio.to_thread(start)
+    assert requests[:5] == [
+        "getMe",
+        "getMe",
+        "deleteWebhook",
+        "deleteWebhook",
+        "getUpdates",
+    ]
+    assert 0 < polling["bootstrap_retries"] <= 5
+    assert polling["drop_pending_updates"] is False
+    assert polling["timeout"] > 10
+
+
+async def test_receipt_blocks_only_its_own_edit(tmp_path: Path, monkeypatch) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    tg = client()
+    for i in (1, 2):
+        await bot.CaptureQueue(state).put(update(tg, i))
+    first, other = [
+        r[0]
+        for r in state.journal.db.execute(
+            "SELECT token FROM messages ORDER BY message_id"
+        )
+    ]
+    with state.journal.db as db:
+        db.execute("UPDATE jobs SET receipt=222 WHERE token=?", (other,))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_receipt(**kwargs) -> SimpleNamespace:
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(message_id=111)
+
+    tg.send_message.side_effect = delayed_receipt
+    receipt = asyncio.create_task(bot._receipt(state, tg, first))
+    await asyncio.wait_for(entered.wait(), 1)
+    edit = asyncio.create_task(bot._progress(state, tg, first, "saved one"))
+    try:
+        await asyncio.wait_for(bot._progress(state, tg, other, "saved two"), 0.5)
+        assert not edit.done()
+        assert tg.edit_message_text.call_args.kwargs["message_id"] == 222
+    finally:
+        release.set()
+        await asyncio.gather(receipt, edit)
+    assert tg.edit_message_text.call_args.kwargs["message_id"] == 111
+    tg.send_message.assert_awaited_once()
+
+
+async def test_rate_limited_final_edit_respects_retry_after(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("PTB_TIMEDELTA", "1")
+    state = make_state(tmp_path, monkeypatch)
+    tg = client()
+    tg.edit_message_text.side_effect = RetryAfter(7)
+    monkeypatch.setattr(
+        bot, "enrich_note", lambda *a, **kw: Enrichment("Note", "body", [], [])
+    )
+    await bot.CaptureQueue(state).put(update(tg, 1))
+    start = bot.time.time()
+    await bot.start_workers(state, tg)
+    try:
+        async with asyncio.timeout(2):
+            while not (
+                job := state.journal.db.execute(
+                    "SELECT * FROM jobs WHERE attempts>0"
+                ).fetchone()
+            ):
+                await asyncio.sleep(0.01)
+        assert job["status"] == "notify"
+        assert job["due"] >= start + 7
+        assert len(list(tmp_path.rglob("*.md"))) == 1
+    finally:
+        await bot.stop_workers(state)
 
 
 async def test_intake_replay_receipt_and_restart(tmp_path: Path, monkeypatch) -> None:
