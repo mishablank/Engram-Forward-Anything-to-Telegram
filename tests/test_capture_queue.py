@@ -254,6 +254,7 @@ async def test_polling_retries_startup_without_dropping_updates(
     monkeypatch.setattr(bot, "_attach_file_logging", lambda path: None)
     monkeypatch.setenv("ENGRAM_STATE_DIR", str(tmp_path / "service"))
     requests = []
+    transports = set()
     polling = {}
     run = bot.Application.run_polling
 
@@ -267,6 +268,7 @@ async def test_polling_retries_startup_without_dropping_updates(
         self, url, method, request_data=None, **kwargs
     ) -> tuple[int, bytes]:
         endpoint = url.rsplit("/", 1)[-1]
+        transports.add(self)
         requests.append(endpoint)
         if endpoint in ("getMe", "deleteWebhook") and requests.count(endpoint) == 1:
             raise TimedOut
@@ -306,6 +308,17 @@ async def test_polling_retries_startup_without_dropping_updates(
     assert 0 < polling["bootstrap_retries"] <= 5
     assert polling["drop_pending_updates"] is False
     assert polling["timeout"] > 10
+    assert len(transports) == 1
+
+
+async def test_startup_warmup_only_reads_model_metadata_and_tolerates_failure() -> None:
+    client = MagicMock()
+    metadata = client.with_options.return_value.models.retrieve
+    metadata.side_effect = TimeoutError()
+    await bot._warm_enrichment(client)
+    client.with_options.assert_called_once_with(max_retries=0)
+    metadata.assert_called_once_with(bot.SUMMARY_MODEL, timeout=3)
+    client.messages.create.assert_not_called()
 
 
 async def test_receipt_blocks_only_its_own_edit(tmp_path: Path, monkeypatch) -> None:

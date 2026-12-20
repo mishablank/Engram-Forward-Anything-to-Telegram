@@ -18,7 +18,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 import httpx
-from anthropic import Anthropic, DefaultHttpxClient
+from anthropic import Anthropic, AnthropicError, DefaultHttpxClient
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
@@ -32,7 +32,13 @@ from telegram.ext import (
 from telegram.request import HTTPXRequest
 
 from . import gitsafe, pending_store
-from .config import DEFAULT_CATEGORY, ENTITY_TYPE_FOLDERS, Config, load_config
+from .config import (
+    DEFAULT_CATEGORY,
+    ENTITY_TYPE_FOLDERS,
+    SUMMARY_MODEL,
+    Config,
+    load_config,
+)
 from .dedupe import find_semantic_duplicate
 from .embeddings import OpenAIEmbedder, SemanticIndex, hybrid_search
 from .entities import (
@@ -1952,6 +1958,14 @@ def _vault_note_paths(base_dir: Path) -> list[Path]:
     return sorted(out)
 
 
+async def _warm_enrichment(client: Anthropic) -> None:
+    try:
+        models = client.with_options(max_retries=0).models
+        await asyncio.to_thread(models.retrieve, SUMMARY_MODEL, timeout=3)
+    except (AnthropicError, OSError):
+        log.warning("Model warmup unavailable")
+
+
 def main() -> None:
     config = load_config()
     log_path = Path(os.environ.get("LOG_FILE", DEFAULT_LOG_PATH)).expanduser()
@@ -1971,22 +1985,21 @@ def main() -> None:
 
     async def start(app: Application) -> None:
         await start_workers(state, app.bot)
+        state.workers.append(asyncio.create_task(_warm_enrichment(state.anthropic)))
         if state._semantic_index.enabled:
             state.index_ready.set()
 
     async def stop(app: Application) -> None:
         await stop_workers(state)
 
+    # Reuse the bootstrap connection for polling. The pool has room for other
+    # requests while one connection waits for the next update.
+    transport = HTTPXRequest(connect_timeout=3, httpx_kwargs={"limits": limits})
     app = (
         Application.builder()
         .token(config.telegram_token)
-        .request(HTTPXRequest(connect_timeout=3, httpx_kwargs={"limits": limits}))
-        .get_updates_request(
-            HTTPXRequest(
-                connect_timeout=3,
-                httpx_kwargs={"limits": httpx.Limits(max_connections=1, keepalive_expiry=60)},
-            )
-        )
+        .request(transport)
+        .get_updates_request(transport)
         .update_queue(CaptureQueue(state))
         .post_init(start)
         .post_stop(stop)
