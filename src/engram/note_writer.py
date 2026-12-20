@@ -8,6 +8,7 @@ from pathlib import Path
 
 from anthropic import Anthropic
 
+from .journal import atomic_write, read_current
 from .merger import merge_note
 from .vault import FRONTMATTER_RE
 
@@ -143,7 +144,7 @@ def write_note(
 ) -> Path:
     vault_dir.mkdir(parents=True, exist_ok=True)
     path = build_filename(msg, vault_dir)
-    path.write_text(build_content(msg, related, tags), encoding="utf-8")
+    atomic_write(path, build_content(msg, related, tags).encode(), None)
     return path
 
 
@@ -173,9 +174,10 @@ def build_update_section(msg: CapturedMessage) -> str:
 
 
 def append_to_note(path: Path, msg: CapturedMessage) -> Path:
-    existing = path.read_text(encoding="utf-8").rstrip()
+    before = path.read_bytes()
+    existing = before.decode().rstrip()
     new_text = existing + "\n" + build_update_section(msg)
-    path.write_text(new_text, encoding="utf-8")
+    atomic_write(path, new_text.encode(), before)
     return path
 
 
@@ -189,16 +191,14 @@ def is_safe_merge(existing: str, merged: str) -> bool:
         return False
     if FRONTMATTER_RE.match(existing) and not FRONTMATTER_RE.match(merged):
         return False
-    if not _embeds(existing).issubset(_embeds(merged)):
-        return False
-    return True
+    return _embeds(existing).issubset(_embeds(merged))
 
 
 def _insert_before_related(text: str, block: str) -> str:
     """Insert `block` ahead of a trailing `*Related: ...*` section, else at the end."""
     m = RELATED_BLOCK_RE.search(text)
     if m is not None:
-        return text[: m.start()] + "\n" + block.rstrip() + "\n" + text[m.start():]
+        return text[: m.start()] + "\n" + block.rstrip() + "\n" + text[m.start() :]
     return text.rstrip() + "\n" + block.rstrip() + "\n"
 
 
@@ -214,16 +214,22 @@ def _new_media_block(merged: str, msg: CapturedMessage) -> str:
     return "\n".join(lines)
 
 
-def merge_into_note(
-    path: Path, msg: CapturedMessage, client: Anthropic
-) -> tuple[Path, bool]:
+def merge_into_note(path: Path, msg: CapturedMessage, client: Anthropic) -> tuple[Path, bool]:
     """Rewrite an existing note to integrate `msg`, the Karpathy-wiki way.
 
     Returns (path, merged). When the LLM rewrite is unsafe (dropped frontmatter or
     an attachment), falls back to the mechanical append so a capture is never lost,
     and returns merged=False.
     """
-    existing = path.read_text(encoding="utf-8")
+    before = read_current(path)
+    if before is None:
+        raise FileNotFoundError
+    output, merged = render_merge(before.decode(), msg, client)
+    atomic_write(path, output.encode(), before)
+    return path, merged
+
+
+def render_merge(existing: str, msg: CapturedMessage, client: Anthropic) -> tuple[str, bool]:
     merged = merge_note(
         client,
         existing,
@@ -231,11 +237,8 @@ def merge_into_note(
         new_source_date=msg.created.strftime("%Y-%m-%d"),
     )
     if not is_safe_merge(existing, merged):
-        log.info("Merge unsafe for %s; falling back to append", path.name)
-        append_to_note(path, msg)
-        return path, False
+        return existing.rstrip() + "\n" + build_update_section(msg), False
     block = _new_media_block(merged, msg)
     if block:
         merged = _insert_before_related(merged, block)
-    path.write_text(merged.rstrip() + "\n", encoding="utf-8")
-    return path, True
+    return merged.rstrip() + "\n", True

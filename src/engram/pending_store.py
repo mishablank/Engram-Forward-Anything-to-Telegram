@@ -11,13 +11,15 @@ The schema is intentionally tiny: a version int and a token->entry map. Telegram
 ``forward_info.date`` (a ``datetime``) is ISO-stringified. Temp files referenced
 in ``pending_files`` are caller-managed — this module only records paths.
 """
+
 from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from telegram import Message
 
@@ -56,6 +58,8 @@ def serialize(pending: dict[str, Any]) -> dict[str, Any]:
     items: dict[str, Any] = {}
     for token, entry in pending.items():
         items[token] = {
+            "owner": entry.owner,
+            "chat_id": entry.chat_id,
             "messages": [m.to_dict() for m in entry.messages],
             "extra_text": entry.extra_text,
             "created_at": entry.created_at,
@@ -77,7 +81,7 @@ def write(path: Path, pending: dict[str, Any]) -> None:
 
 def load(
     path: Path,
-    bot: "Bot",
+    bot: Bot,
     pending_cls: Callable[..., Any],
 ) -> dict[str, Any]:
     if not path.exists():
@@ -90,10 +94,15 @@ def load(
     if raw.get("version") != SCHEMA_VERSION:
         log.warning(
             "Pending store at %s has version %r (expected %d); ignoring",
-            path, raw.get("version"), SCHEMA_VERSION,
+            path,
+            raw.get("version"),
+            SCHEMA_VERSION,
         )
         return {}
-    items = raw.get("items") or {}
+    return restore(raw.get("items") or {}, bot, pending_cls)
+
+
+def restore(items: dict, bot: Bot, pending_cls: Callable[..., Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for token, data in items.items():
         try:
@@ -106,11 +115,14 @@ def load(
         if missing:
             log.warning(
                 "Dropping pending capture %s: missing files %s",
-                token, [str(p) for p in missing],
+                token,
+                [str(p) for p in missing],
             )
             continue
         out[token] = pending_cls(
             messages=messages,
+            owner=data.get("owner"),
+            chat_id=data.get("chat_id"),
             extra_text=data.get("extra_text", ""),
             created_at=float(data.get("created_at") or 0.0),
             pending_files=pending_files,

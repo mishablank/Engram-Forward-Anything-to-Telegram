@@ -1,20 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import secrets
 import shutil
+import sqlite3
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Awaitable, Callable
 
 from anthropic import Anthropic
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -28,21 +30,34 @@ from . import gitsafe, pending_store
 from .config import DEFAULT_CATEGORY, ENTITY_TYPE_FOLDERS, Config, load_config
 from .dedupe import find_semantic_duplicate
 from .embeddings import OpenAIEmbedder, SemanticIndex, hybrid_search
-from .entities import extract_entities, rebuild_entity_pages, upsert_entity_page
+from .entities import (
+    entity_path,
+    extract_entities,
+    rebuild_entity_pages,
+    upsert_entity_page,
+)
 from .fetcher import fetch_urls
 from .inbox import clear_pending, find_pending, move_note, preview
+from .journal import Conflict, Journal, atomic_write, read_current
 from .linker import answer_from_vault, enrich_note
 from .note_writer import (
+    EMBED_RE,
     CapturedMessage,
-    append_to_note,
+    build_content,
+    build_filename,
     extract_urls,
-    merge_into_note,
-    write_note,
+    render_merge,
 )
 from .pdf import extract_pdf_text
 from .relinker import relink_note
 from .retro import merge_duplicate_notes
-from .vault import VaultIndex, is_available, load_note_body, scan_vault, search_vault
+from .vault import (
+    VaultIndex,
+    excluded,
+    is_available,
+    load_note_body,
+    scan_vault,
+)
 from .vision import ocr_image
 from .whisper import transcribe
 
@@ -50,18 +65,59 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 DEFAULT_LOG_PATH = Path.home() / ".engram.log"
 DEFAULT_STATE_DIR = Path.home() / ".engram"
 
-logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
+for name in ("httpx", "httpcore"):
+    logging.getLogger(name).setLevel(logging.WARNING)
 log = logging.getLogger("engram")
+
+
+class _SafeFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        # Emit known templates and numeric measurements only. Library exceptions
+        # and HTTP errors can contain full request URLs, tokens and note text.
+        safe = logging.makeLogRecord(record.__dict__.copy())
+        if not record.name.startswith("engram"):
+            safe.msg, safe.args = "Library event", ()
+        elif record.args:
+            safe.args = tuple(
+                value if isinstance(value, (int, float)) else "[private]" for value in record.args
+            )
+        if record.exc_info and record.exc_info[0]:
+            safe.msg = str(safe.msg) + " (" + record.exc_info[0].__name__ + ")"
+        safe.exc_info = safe.exc_text = safe.stack_info = None
+        return super().format(safe)
+
+
+class _PrivateLog(RotatingFileHandler):
+    def _open(self):
+        return open(
+            self.baseFilename,
+            self.mode,
+            encoding="utf-8",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        )
 
 
 def _attach_file_logging(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(
-        path, maxBytes=5_000_000, backupCount=3, encoding="utf-8"
-    )
-    handler.setFormatter(logging.Formatter(LOG_FORMAT))
-    handler.setLevel(logging.INFO)
-    logging.getLogger().addHandler(handler)
+    for candidate in [path, *(Path(f"{path}.{i}") for i in range(1, 4))]:
+        if candidate.is_symlink():
+            raise ValueError("Log path cannot be a symlink")
+        if candidate.exists():
+            candidate.chmod(0o600)
+    root = logging.getLogger()
+    if not root.handlers:
+        root.addHandler(logging.StreamHandler())
+    root.setLevel(logging.INFO)
+    root.addHandler(_PrivateLog(path, maxBytes=5_000_000, backupCount=3, encoding="utf-8"))
+    for handler in root.handlers:
+        handler.setFormatter(_SafeFormatter(LOG_FORMAT))
+
+
+def _error_message(exc: Exception) -> str:
+    code = secrets.randbelow(1_000_000)
+    log.error("Operation failed, reference %06d", code, exc_info=exc)
+    return f"Operation failed. Reference {code:06d}."
+
 
 VAULT_REFRESH_SECONDS = 600
 MEDIA_GROUP_DEBOUNCE = 2.0
@@ -85,6 +141,8 @@ class _PendingCapture:
     created_at: float = 0.0
     pending_files: list[Path] = field(default_factory=list)
     forward_info: dict | None = None
+    owner: int | None = None
+    chat_id: int | None = None
 
 
 @dataclass
@@ -96,6 +154,9 @@ class _AskThread:
 @dataclass
 class _ReviewItem:
     path: Path
+    owner: int
+    chat_id: int
+    version: bytes
     created_at: float = 0.0
 
 
@@ -107,16 +168,28 @@ class BotState:
         self._vault_loaded_at: float = 0.0
         self._media_groups: dict[str, _GroupBuffer] = {}
         self._pending: dict[str, _PendingCapture] = {}
-        self._last_capture: dict[int, Path] = {}  # chat_id -> last note path
         self._ask_threads: dict[tuple[int, int], _AskThread] = {}  # (chat_id, bot_msg_id) -> thread
         self._review_items: dict[str, _ReviewItem] = {}
         self._state_dir = state_dir
-        embedder = (
-            OpenAIEmbedder(api_key=config.openai_api_key)
-            if config.openai_api_key
-            else None
+        self.journal = Journal(state_dir, config.base_dir, config.telegram_token.partition(":")[0])
+        self._last_capture = self.journal.latest()
+        self.workers: list[asyncio.Task] = []
+        self.entities = asyncio.Queue()
+        self.receipts = asyncio.Queue()
+        self.ready = asyncio.Event()
+        self.receipt_lock = asyncio.Lock()
+        self.writer = asyncio.Lock()
+        self.media_slots = asyncio.Semaphore(3)
+        embedder = OpenAIEmbedder(api_key=config.openai_api_key) if config.openai_api_key else None
+        self.dirty: set[Path] = set()
+        self.index_ready = asyncio.Event()
+        self.ignore_dirs = ("attachments", *config.private_folders)
+        self._semantic_index = SemanticIndex(
+            config.base_dir,
+            embedder,
+            ignore_dirs=self.ignore_dirs,
+            db_path=state_dir / "embeddings.db" if state_dir else None,
         )
-        self._semantic_index = SemanticIndex(config.base_dir, embedder)
 
     @property
     def _pending_path(self) -> Path | None:
@@ -138,8 +211,11 @@ class BotState:
         out: list[Path] = []
         for src in files:
             if not src.exists():
-                continue
+                raise FileNotFoundError
             dest = dest_dir / src.name
+            if dest == src:
+                out.append(src)
+                continue
             try:
                 src.replace(dest)
             except OSError:
@@ -153,40 +229,58 @@ class BotState:
             return
         shutil.rmtree(self._pending_files_dir / token, ignore_errors=True)
 
-    def persist_pending(self) -> None:
-        path = self._pending_path
-        if path is None:
+    def persist_pending(self, token: str | None = None) -> None:
+        if self._state_dir is None:
             return
-        try:
-            pending_store.write(path, self._pending)
-        except OSError:
-            log.exception("Failed to persist pending captures to %s", path)
+        items = self._pending if token is None else {token: self._pending[token]}
+        with self.journal.db as db:
+            for key, data in pending_store.serialize(items)["items"].items():
+                db.execute("INSERT OR REPLACE INTO pending VALUES (?,?)", (key, json.dumps(data)))
 
     def load_pending(self, bot) -> int:
         path = self._pending_path
-        if path is None:
-            return 0
-        restored = pending_store.load(path, bot, _PendingCapture)
-        self._pending.update(restored)
-        if restored:
-            log.info("Restored %d pending capture(s) from %s", len(restored), path)
-        return len(restored)
+        if path and path.exists():
+            old = pending_store.load(path, bot, _PendingCapture)
+            for token, pending in old.items():
+                if not token.replace("_", "").replace("-", "").isalnum():
+                    continue
+                if pending.messages:
+                    chat = pending.messages[0].chat
+                    if chat.type != "private":
+                        continue
+                    pending.owner = pending.chat_id = chat.id
+                elif len(self.config.allowed_user_ids) == 1:
+                    pending.owner = pending.chat_id = next(iter(self.config.allowed_user_ids))
+                else:
+                    continue
+                if any(
+                    not f.resolve().is_relative_to((self._pending_files_dir / token).resolve())
+                    for f in pending.pending_files
+                ):
+                    continue
+                self._pending[token] = pending
+                self.persist_pending(token)
+            if old and len(self._pending) == len(old):
+                path.replace(path.with_suffix(".migrated"))
+        items = {
+            key: json.loads(data) for key, data in self.journal.db.execute("SELECT * FROM pending")
+        }
+        self._pending.update(pending_store.restore(items, bot, _PendingCapture))
+        return len(self._pending)
 
-    def _cleanup_pending(self) -> None:
-        now = time.time()
-        stale = [t for t, p in self._pending.items() if now - p.created_at > PENDING_TTL_SECONDS]
-        if not stale:
-            return
-        for t in stale:
-            self._pending.pop(t, None)
-            self._drop_pending_files(t)
-        self.persist_pending()
+    def complete_pending(self, token: str) -> None:
+        with self.journal.db as db:
+            db.execute("DELETE FROM pending WHERE token=?", (token,))
+        entry = self._pending.pop(token, None)
+        if entry and not self._state_dir:
+            for path in entry.pending_files:
+                path.unlink(missing_ok=True)
+        self._drop_pending_files(token)
 
     def _cleanup_ask_threads(self) -> None:
         now = time.time()
         stale = [
-            k for k, th in self._ask_threads.items()
-            if now - th.created_at > ASK_THREAD_TTL_SECONDS
+            k for k, th in self._ask_threads.items() if now - th.created_at > ASK_THREAD_TTL_SECONDS
         ]
         for k in stale:
             self._ask_threads.pop(k, None)
@@ -194,23 +288,32 @@ class BotState:
     def _cleanup_review_items(self) -> None:
         now = time.time()
         stale = [
-            t for t, it in self._review_items.items()
-            if now - it.created_at > PENDING_TTL_SECONDS
+            t for t, it in self._review_items.items() if now - it.created_at > PENDING_TTL_SECONDS
         ]
         for t in stale:
             self._review_items.pop(t, None)
 
     def vault_index(self) -> VaultIndex:
-        if time.time() - self._vault_loaded_at > VAULT_REFRESH_SECONDS:
+        if not self.workers and time.time() - self._vault_loaded_at > VAULT_REFRESH_SECONDS:
             self.refresh_vault()
         return self._vault_index
 
-    def invalidate_vault_cache(self) -> None:
-        self._vault_loaded_at = 0.0
+    def permitted(self, path: Path) -> bool:
+        return path.resolve().is_relative_to(self.config.base_dir.resolve()) and not excluded(
+            path, self.config.base_dir, self.ignore_dirs
+        )
+
+    def changed(self, path: Path) -> None:
+        if not self.permitted(path):
+            return
+        self._vault_index.update(path)
+        if self._semantic_index.enabled:
+            self.dirty.add(path)
+            self.index_ready.set()
 
     def refresh_vault(self) -> None:
         log.info("Scanning vault: %s", self.config.base_dir)
-        self._vault_index = scan_vault(self.config.base_dir)
+        self._vault_index = scan_vault(self.config.base_dir, self.ignore_dirs)
         self._vault_loaded_at = time.time()
         log.info(
             "Indexed %d notes, %d tags",
@@ -236,19 +339,22 @@ def _obsidian_link(vault_name: str, path: Path, base_dir: Path) -> str | None:
     except ValueError:
         return None
     from urllib.parse import quote
+
     return f"obsidian://open?vault={quote(vault_name)}&file={quote(rel.as_posix())}"
 
 
 def _is_authorized(state: BotState, update: Update) -> bool:
     user = update.effective_user
-    return bool(user and user.id in state.config.allowed_user_ids)
+    chat = update.effective_chat
+    return bool(
+        user and user.id in state.config.allowed_user_ids and chat and chat.type == "private"
+    )
 
 
 async def _download_photo(message: Message, target_dir: Path, n: int) -> Path:
     photo = message.photo[-1]
     target_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    filename = f"{ts}-{n}.jpg"
+    filename = f"download-{n}.jpg"
     file = await photo.get_file()
     full_path = target_dir / filename
     await file.download_to_drive(full_path)
@@ -260,8 +366,12 @@ async def _download_document(message: Message) -> tuple[Path, str]:
     file = await doc.get_file()
     suffix = Path(doc.file_name or "file").suffix or ".bin"
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-    Path(tmp_path).unlink()
-    await file.download_to_drive(tmp_path)
+    os.close(fd)
+    try:
+        await file.download_to_drive(tmp_path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
     return Path(tmp_path), (doc.file_name or f"document{suffix}")
 
 
@@ -286,7 +396,9 @@ def _extract_forward_info(messages: list[Message]) -> dict | None:
                 user = getattr(origin, "sender_user", None)
                 if user is not None:
                     username = getattr(user, "username", None)
-                    full_name = getattr(user, "full_name", None) or getattr(user, "first_name", None)
+                    full_name = getattr(user, "full_name", None) or getattr(
+                        user, "first_name", None
+                    )
                     display = f"@{username}" if username else full_name
                 else:
                     display = getattr(origin, "sender_user_name", None)
@@ -311,7 +423,9 @@ def _extract_forward_info(messages: list[Message]) -> dict | None:
             }
         if fwd_user is not None:
             username = getattr(fwd_user, "username", None)
-            full_name = getattr(fwd_user, "full_name", None) or getattr(fwd_user, "first_name", None)
+            full_name = getattr(fwd_user, "full_name", None) or getattr(
+                fwd_user, "first_name", None
+            )
             display = f"@{username}" if username else full_name
             return {
                 "from": display,
@@ -326,18 +440,56 @@ async def _download_voice(message: Message) -> Path:
     file = await voice.get_file()
     suffix = ".ogg" if message.voice else (Path(voice.file_name or "audio.ogg").suffix or ".ogg")
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
-    Path(tmp_path).unlink()  # mkstemp creates the file; we want a fresh path
-    await file.download_to_drive(tmp_path)
+    os.close(fd)
+    try:
+        await file.download_to_drive(tmp_path)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
     return Path(tmp_path)
 
 
-def _ocr_collected_images(state: BotState, image_paths: list[Path]) -> str:
-    chunks: list[str] = []
-    for p in image_paths:
-        text = ocr_image(p, state.anthropic)
-        if text:
-            chunks.append(text)
-    return "\n\n".join(chunks)
+async def _stage_photos(
+    state: BotState, photos: list[tuple[int, Message]], directory: Path, ocr: bool
+) -> tuple[list[Path], str]:
+    directory.mkdir(parents=True, exist_ok=True)
+
+    async def stage(index: int, message: Message) -> tuple[Path, str]:
+        async with state.media_slots:
+            target = directory / f"photo-{index}.jpg"
+            if not target.exists():
+                downloaded = await _download_photo(message, directory, index)
+                downloaded.replace(target)
+            if not ocr:
+                return target, ""
+            transcript = target.with_suffix(".txt")
+            if not transcript.exists():
+                text = await asyncio.to_thread(ocr_image, target, state.anthropic)
+                if text:
+                    atomic_write(transcript, text.encode(), None)
+                return target, text or ""
+            return target, transcript.read_text(encoding="utf-8")
+
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(stage(i, m)) for i, m in photos]
+    results = [task.result() for task in tasks]
+    return [path for path, _ in results], "\n\n".join(t for _, t in results if t)
+
+
+def _copy_attachments(files: list[Path], target: Path, token: str) -> list[str]:
+    names = []
+    for path in files:
+        name = f"{token}-{path.name}" if path.name.startswith("photo-") else path.name
+        dest = target / name
+        if dest.exists() and read_current(dest) != path.read_bytes():
+            name = f"{token}-{path.name}"
+            dest = target / name
+        if not dest.exists():
+            atomic_write(dest, path.read_bytes(), None)
+        elif read_current(dest) != path.read_bytes():
+            raise Conflict
+        names.append(f"attachments/{name}")
+    return names
 
 
 async def _process_messages(
@@ -346,207 +498,195 @@ async def _process_messages(
     *,
     extra_text: str = "",
     redo: bool = False,
-    delete_existing: Path | None = None,
+    replace_path: Path | None = None,
     forced_folder: str | None = None,
     pending_files: list[Path] | None = None,
     forward_info: dict | None = None,
+    token: str | None = None,
+    chat_id: int = 0,
 ) -> tuple[Path, str]:
-    text_parts: list[str] = []
-    photo_messages: list[tuple[int, Message]] = []
-    for i, m in enumerate(messages, 1):
-        if m.photo:
-            photo_messages.append((i, m))
-        body = m.text or m.caption or ""
-        if body:
-            text_parts.append(body)
+    token = token or secrets.token_urlsafe(10)
+    if state.journal.operation(token):
+        async with state.writer:
+            path = state.journal.finish(token)
+            state.changed(path)
+            state._last_capture[chat_id] = path
+            return path, path.parent.name
+    private = bool(
+        (forced_folder and not state.permitted(state.config.base_dir / forced_folder))
+        or (replace_path and not state.permitted(replace_path))
+    )
+    if replace_path:
+        state.journal.relative(replace_path)
+    previous = read_current(replace_path) if replace_path else None
+    if replace_path:
+        latest = state.journal.db.execute(
+            "SELECT after FROM operations WHERE path=? AND status='saved' ORDER BY created DESC LIMIT 1",
+            (state.journal.relative(replace_path),),
+        ).fetchone()
+        if previous is None or (latest and latest["after"] != previous):
+            raise Conflict
 
+    photos = [(i, m) for i, m in enumerate(messages, 1) if m.photo]
+    parts = [m.text or m.caption for m in messages if m.text or m.caption]
     if extra_text.strip():
-        text_parts.append(extra_text.strip())
+        parts.append(extra_text.strip())
+    raw_text = "\n\n".join(parts)
+    urls = list(dict.fromkeys(extract_urls(raw_text))) if messages or replace_path else []
+    failed = False
+    staged = []
+    temporary = None
+    if photos:
+        if state._pending_files_dir:
+            directory = state._pending_files_dir / token
+        else:
+            temporary = tempfile.TemporaryDirectory()
+            directory = Path(temporary.name)
+        staged, recognized = await _stage_photos(
+            state, photos, directory, not private and not raw_text.strip()
+        )
+        if recognized:
+            raw_text = recognized
 
-    raw_text = "\n\n".join(text_parts)
-    urls = extract_urls(raw_text)
-
-    pre_ocr_paths: list[Path] = []
-    if photo_messages and not raw_text.strip():
-        # OCR photos to a temp dir so we can route by content first
-        with tempfile.TemporaryDirectory() as td:
-            tmp_dir = Path(td)
-            for i, m in photo_messages:
-                p = await _download_photo(m, tmp_dir, i)
-                pre_ocr_paths.append(p)
-            ocr_text = await asyncio.to_thread(_ocr_collected_images, state, pre_ocr_paths)
-        if ocr_text:
-            raw_text = ocr_text
-            urls = extract_urls(raw_text)
-
-    if raw_text.strip():
-        fetched = await asyncio.to_thread(fetch_urls, urls) if urls else {}
+    folder = DEFAULT_CATEGORY
+    title = None
+    body_text = raw_text
+    related, tags = [], []
+    source_type = "image" if photos else "other"
+    review_pending = True
+    if raw_text.strip() and not private:
+        fetched = (
+            await asyncio.to_thread(fetch_urls, urls[:5])
+            if urls and (messages or replace_path)
+            else {}
+        )
+        index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
         enrichment = await asyncio.to_thread(
             enrich_note,
             raw_text,
-            state.vault_index(),
+            index,
             state.anthropic,
             fetched,
             state.config.categories,
             redo=redo,
         )
-        folder = enrichment.folder
+        failed = enrichment.failed
+        if failed and replace_path:
+            raise RuntimeError("Enrichment unavailable, previous note retained")
+        review_pending = (
+            failed
+            or enrichment.confidence != "high"
+            or enrichment.folder not in state.config.categories
+        )
+        if not review_pending:
+            folder = enrichment.folder
         title = enrichment.title or None
-        body_text = enrichment.summary
-        related, tags = enrichment.related, enrichment.tags
+        body_text = enrichment.summary or raw_text
+        related, tags = list(enrichment.related), enrichment.tags
         source_type = enrichment.source_type
-        review_pending = enrichment.confidence == "low"
-    else:
-        folder = DEFAULT_CATEGORY
-        title = None
-        body_text = ""
-        related, tags = [], []
-        source_type = "image" if photo_messages else "other"
-        review_pending = False
-
     if forced_folder is not None:
         folder = forced_folder
 
-    if delete_existing is not None and delete_existing.exists():
-        log.info("Redo: deleting existing note %s", delete_existing)
-        delete_existing.unlink()
-        state.invalidate_vault_cache()
+    candidate = None
+    if (
+        not private
+        and not failed
+        and not redo
+        and not replace_path
+        and body_text.strip()
+        and not any(state.vault_index().find_by_url(u) for u in urls)
+    ):
+        try:
+            candidate = await asyncio.to_thread(
+                find_semantic_duplicate, state._semantic_index, state.anthropic, title, body_text
+            )
+        except Exception:
+            log.exception("Semantic lookup unavailable")
 
-    duplicate = (
-        None if redo else _find_duplicate(state.vault_index(), urls, title)
-    )
-
-    if duplicate is None and not redo and body_text.strip():
-        duplicate = await asyncio.to_thread(
-            find_semantic_duplicate,
-            state._semantic_index,
-            state.anthropic,
-            title,
-            body_text,
+    async with state.writer:
+        existing = replace_path
+        if not existing and not private and not failed and not redo:
+            idx = state.vault_index()
+            existing = idx.find_by_url(urls[0]) if len(urls) == 1 else None
+            suggestion = (idx.find_by_title(title) if title else None) or candidate
+            if (
+                not existing
+                and suggestion
+                and state.permitted(suggestion)
+                and is_available(suggestion)
+            ):
+                if state.config.folder_first:
+                    existing = suggestion
+                else:
+                    review_pending = True
+                    if suggestion.stem not in related:
+                        related.append(suggestion.stem)
+        if (
+            existing
+            and not replace_path
+            and (not state.permitted(existing) or not is_available(existing))
+        ):
+            existing = None
+            review_pending = True
+        if existing and not replace_path and review_pending and not forced_folder:
+            existing = None
+        dest = existing.parent if existing else state.config.base_dir / folder
+        state.journal.relative(dest / "attachments")
+        images = await asyncio.to_thread(_copy_attachments, staged, dest / "attachments", token)
+        files = await asyncio.to_thread(
+            _copy_attachments, pending_files or [], dest / "attachments", token
         )
-
-    fwd_from = forward_info.get("from") if forward_info else None
-    fwd_at = forward_info.get("date") if forward_info else None
-    fwd_msg_id = forward_info.get("message_id") if forward_info else None
-
-    if duplicate is not None:
-        attachments_dir = duplicate.parent / "attachments"
-        images: list[str] = []
-        for i, m in photo_messages:
-            full = await _download_photo(m, attachments_dir, i)
-            images.append(f"attachments/{full.name}")
-        attachments = _move_pending_files(pending_files or [], attachments_dir)
-        captured = CapturedMessage(
+        info = forward_info or _extract_forward_info(messages) or {}
+        capture = CapturedMessage(
             text=body_text,
             title=title,
             source_urls=urls,
             images=images,
-            attachments=attachments,
+            attachments=files,
             source_type=source_type,
-            created=datetime.now(),
-            forwarded_from=fwd_from,
-            forwarded_at=fwd_at,
-            original_message_id=fwd_msg_id,
+            forwarded_from=info.get("from"),
+            forwarded_at=info.get("date"),
+            original_message_id=info.get("message_id"),
             review_pending=review_pending,
         )
-        # Karpathy-wiki merge: rewrite the canonical note to integrate the new
-        # source instead of appending a dated block. Snapshot first so a bad
-        # rewrite is one `git revert` away; merge_into_note falls back to a safe
-        # append if the LLM rewrite would drop frontmatter or an attachment.
-        gitsafe.snapshot(
-            state.config.base_dir, f"engram: pre-merge {duplicate.stem}"
-        )
-        path, merged = await asyncio.to_thread(
-            merge_into_note, duplicate, captured, state.anthropic
-        )
-        state.invalidate_vault_cache()
-        await asyncio.to_thread(_update_entities, state, path.stem, body_text)
-        verb = "merged" if merged else "appended"
-        return path, f"{path.parent.name} ({verb})"
-
-    target_dir = state.config.base_dir / folder
-    attachments_dir = target_dir / "attachments"
-    images = []
-    for i, m in photo_messages:
-        full = await _download_photo(m, attachments_dir, i)
-        images.append(f"attachments/{full.name}")
-    attachments = _move_pending_files(pending_files or [], attachments_dir)
-
-    captured = CapturedMessage(
-        text=body_text,
-        title=title,
-        source_urls=urls,
-        images=images,
-        attachments=attachments,
-        source_type=source_type,
-        created=datetime.now(),
-        forwarded_from=fwd_from,
-        forwarded_at=fwd_at,
-        original_message_id=fwd_msg_id,
-        review_pending=review_pending,
-    )
-    path = write_note(captured, target_dir, related=related, tags=tags)
-    state.invalidate_vault_cache()
-    await asyncio.to_thread(_update_entities, state, path.stem, body_text)
-    return path, folder
-
-
-def _update_entities(state: BotState, source_title: str, body: str) -> None:
-    """Extract entities from a captured note and grow their typed wiki pages.
-
-    Best-effort: never raises into the capture path.
-    """
-    if not body.strip():
-        return
-    try:
-        for ent in extract_entities(state.anthropic, source_title, body):
-            upsert_entity_page(state.config.base_dir, ent, source_title)
-    except Exception:
-        log.exception("Entity update failed for %s", source_title)
-
-
-def _move_pending_files(srcs: list[Path], target_dir: Path) -> list[str]:
-    if not srcs:
-        return []
-    target_dir.mkdir(parents=True, exist_ok=True)
-    out: list[str] = []
-    for src in srcs:
-        if not src.exists():
-            continue
-        dest = target_dir / src.name
-        n = 2
-        while dest.exists():
-            dest = target_dir / f"{src.stem} ({n}){src.suffix}"
-            n += 1
+        operation = ""
+        if existing and not replace_path:
+            previous = read_current(existing)
+            if previous is None:
+                raise Conflict
+            content, merged = await asyncio.to_thread(
+                render_merge, previous.decode(), capture, state.anthropic
+            )
+            operation = " (merged)" if merged else " (appended)"
+        else:
+            content = build_content(capture, related=related, tags=tags)
+            if previous:
+                for embed in EMBED_RE.findall(previous.decode()):
+                    if embed not in content:
+                        content += "\n" + embed + "\n"
+        path = existing or build_filename(capture, dest)
         try:
-            src.replace(dest)
-        except OSError:
-            # Cross-device fallback: copy + unlink
-            import shutil
-            shutil.copy2(src, dest)
-            src.unlink(missing_ok=True)
-        out.append(f"attachments/{dest.name}")
-    return out
-
-
-def _find_duplicate(index: VaultIndex, urls: list[str], title: str | None) -> Path | None:
-    for url in urls:
-        match = index.find_by_url(url.rstrip("/"))
-        if match is not None:
-            log.info("Duplicate by URL %s -> %s", url, match.name)
-            return match
-    if title:
-        match = index.find_by_title(title)
-        if match is not None:
-            log.info("Duplicate by title %r -> %s", title, match.name)
-            return match
-    return None
+            state.journal.save(token, chat_id, path, previous, content.encode(), raw_text, failed)
+        except Conflict:
+            if state.journal.operation(token):
+                raise
+            capture.review_pending = True
+            path = build_filename(capture, dest)
+            content = build_content(capture, related=related, tags=tags)
+            state.journal.save(token, chat_id, path, None, content.encode(), raw_text, failed)
+            operation = " (review)"
+        state._last_capture[chat_id] = path
+        state.changed(path)
+        if temporary:
+            temporary.cleanup()
+        if state.workers and not failed and body_text.strip() and state.permitted(path):
+            state.entities.put_nowait((path, token, body_text))
+        return path, dest.relative_to(state.config.base_dir).as_posix() + operation
 
 
 def _folder_keyboard(token: str, categories: tuple[str, ...]) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(c, callback_data=f"f|{token}|{i}")]
-        for i, c in enumerate(categories)
+        [InlineKeyboardButton(c, callback_data=f"f|{token}|{i}")] for i, c in enumerate(categories)
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -575,9 +715,11 @@ async def _ask_folder(
     extra_text: str = "",
     pending_files: list[Path] | None = None,
     forward_info: dict | None = None,
+    owner: int | None = None,
+    chat_id: int | None = None,
+    token: str | None = None,
 ) -> str:
-    state._cleanup_pending()
-    token = secrets.token_urlsafe(8)
+    token = token or secrets.token_urlsafe(8)
     if forward_info is None:
         forward_info = _extract_forward_info(messages)
     stashed = state.stash_pending_files(token, list(pending_files or []))
@@ -587,30 +729,67 @@ async def _ask_folder(
         created_at=time.time(),
         pending_files=stashed,
         forward_info=forward_info,
+        owner=owner,
+        chat_id=chat_id,
     )
-    state.persist_pending()
+    state.persist_pending(token)
     kb = _folder_keyboard(token, state.config.categories)
     await send("Choose a folder:", reply_markup=kb)
     return token
 
 
 TEXT_EXTENSIONS = {
-    ".md", ".markdown", ".txt", ".text", ".log", ".csv", ".tsv",
-    ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env",
-    ".xml", ".html", ".htm", ".rst", ".org", ".tex",
-    ".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".bash", ".zsh",
-    ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".rb",
-    ".css", ".scss", ".sass", ".sql",
+    ".md",
+    ".markdown",
+    ".txt",
+    ".text",
+    ".log",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".env",
+    ".xml",
+    ".html",
+    ".htm",
+    ".rst",
+    ".org",
+    ".tex",
+    ".py",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".go",
+    ".rs",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".rb",
+    ".css",
+    ".scss",
+    ".sass",
+    ".sql",
 }
 
-DOCX_MIME = (
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-)
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 DOC_MIMES = ("application/msword", "application/x-msword")
 
 
 def extract_docx_text(path: Path) -> str:
-    from docx import Document  # imported lazily so tests can monkeypatch this module-level fn
+    from docx import (
+        Document,  # imported lazily so tests can monkeypatch this module-level fn
+    )
 
     document = Document(str(path))
     parts: list[str] = [p.text for p in document.paragraphs if p.text]
@@ -629,6 +808,7 @@ def extract_doc_text(path: Path) -> str:
     result = subprocess.run(
         ["textutil", "-convert", "txt", "-stdout", str(path)],
         capture_output=True,
+        check=False,
         timeout=30,
     )
     if result.returncode != 0:
@@ -655,138 +835,422 @@ def _classify_document(mime: str, name: str) -> str:
     return "unsupported"
 
 
-async def _handle_document(state: BotState, update: Update, message: Message) -> None:
-    doc = message.document
-    mime = (doc.mime_type or "").lower()
-    name = doc.file_name or ""
-    kind = _classify_document(mime, name)
-    if kind == "pdf":
-        await _handle_pdf_document(state, update, message)
-        return
-    if kind == "docx":
-        await _handle_word_document(state, update, message, fmt="docx")
-        return
-    if kind == "doc":
-        await _handle_word_document(state, update, message, fmt="doc")
-        return
-    if kind == "text":
-        await _handle_text_document(state, update, message)
-        return
-    await update.effective_chat.send_message(
-        f"Unsupported document type: {mime or 'unknown'}. "
-        "Supported: PDFs, Word (.docx/.doc), and plain-text formats (.md, .txt, .csv, .json, code, etc.)."
-    )
-
-
-async def _handle_pdf_document(state: BotState, update: Update, message: Message) -> None:
-    await update.effective_chat.send_message("Extracting PDF text…")
-    pdf_path, _ = await _download_document(message)
-    try:
-        text = await asyncio.to_thread(extract_pdf_text, pdf_path)
-    except Exception:
-        log.exception("PDF extraction failed")
-        text = ""
-    caption = message.caption or ""
-    combined = "\n\n".join(t for t in (caption, text) if t.strip())
-    if not combined.strip():
-        await update.effective_chat.send_message(
-            "Could not extract any text from PDF — capturing as attachment with default routing."
+def _intake(state: BotState, update: Update) -> bool:
+    message = update.message
+    if not message or not _is_authorized(state, update):
+        return False
+    if message.text and message.text.startswith("/"):
+        return False
+    if message.reply_to_message:
+        key = message.chat_id, message.reply_to_message.message_id
+        state._cleanup_ask_threads()
+        if key in state._ask_threads:
+            return False
+    if not (
+        message.text
+        or message.photo
+        or message.document
+        or message.voice
+        or message.audio
+        or message.caption
+    ):
+        return False
+    if (
+        message.document
+        and _classify_document(
+            (message.document.mime_type or "").lower(), message.document.file_name or ""
         )
-    forward_info = _extract_forward_info([message])
-    await _ask_folder(
-        state,
-        update.effective_chat.send_message,
-        [],
-        extra_text=combined,
-        pending_files=[pdf_path],
-        forward_info=forward_info,
+        == "unsupported"
+    ):
+        return False
+    album = message.media_group_id if message.photo else None
+    token = state.journal.enqueue(
+        update.update_id,
+        message.chat_id,
+        update.effective_user.id,
+        message.message_id,
+        message.to_json(),
+        album,
+        MEDIA_GROUP_DEBOUNCE if album else 0,
     )
+    if token:
+        state.ready.set()
+        state.receipts.put_nowait(token)
+    return True
 
 
-async def _handle_word_document(
-    state: BotState, update: Update, message: Message, *, fmt: str
+class CaptureQueue(asyncio.Queue):
+    """The poller awaits put before acknowledging its batch of updates."""
+
+    def __init__(self, state: BotState):
+        super().__init__()
+        self.state = state
+
+    async def put(self, item: object) -> None:
+        if isinstance(item, Update) and _intake(self.state, item):
+            return
+        await super().put(item)
+
+
+async def _receipt(state: BotState, tg: Bot, token: str) -> None:
+    async with state.receipt_lock:
+        job = state.journal.job(token)
+        if (
+            job["receipt"]
+            or job["status"] in ("done", "failed", "waiting")
+            or job["owner"] not in state.config.allowed_user_ids
+        ):
+            return
+        payload = state.journal.db.execute(
+            "SELECT payload FROM messages WHERE token=? LIMIT 1", (token,)
+        ).fetchone()[0]
+        media = any(key in json.loads(payload) for key in ("document", "voice", "audio", "photo"))
+        try:
+            sent = await tg.send_message(
+                chat_id=job["chat"],
+                text="Received · downloading" if media else "Captured · organizing",
+            )
+        except Exception:
+            log.exception("Receipt delivery failed")
+            return
+        with state.journal.db as db:
+            db.execute("UPDATE jobs SET receipt=? WHERE token=?", (sent.message_id, token))
+
+
+async def _receipt_worker(state: BotState, tg: Bot) -> None:
+    while True:
+        token = await state.receipts.get()
+        try:
+            await _receipt(state, tg, token)
+        except Exception:
+            log.exception("Receipt failed")
+        finally:
+            state.receipts.task_done()
+
+
+async def _progress(
+    state: BotState, tg: Bot, token: str, text: str, keyboard: InlineKeyboardMarkup | None = None
 ) -> None:
-    await update.effective_chat.send_message(
-        f"Extracting {fmt.upper()} text…"
+    async with state.receipt_lock:
+        job = state.journal.job(token)
+        kwargs = {
+            "chat_id": job["chat"],
+            "text": text,
+            "reply_markup": keyboard,
+            "disable_web_page_preview": True,
+        }
+        if job["receipt"]:
+            try:
+                await tg.edit_message_text(message_id=job["receipt"], **kwargs)
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
+        else:
+            sent = await tg.send_message(**kwargs)
+            with state.journal.db as db:
+                db.execute("UPDATE jobs SET receipt=? WHERE token=?", (sent.message_id, token))
+
+
+async def _prepare(
+    state: BotState, messages: list[Message], token: str, private: bool = False
+) -> _PendingCapture:
+    first = messages[0]
+    pending = _PendingCapture(
+        messages, created_at=time.time(), forward_info=_extract_forward_info(messages)
     )
-    file_path, _ = await _download_document(message)
-    extractor = extract_docx_text if fmt == "docx" else extract_doc_text
-    try:
-        text = await asyncio.to_thread(extractor, file_path)
-    except Exception:
-        log.exception("%s extraction failed", fmt)
+    if not (first.document or first.voice or first.audio):
+        return pending
+    directory = state._pending_files_dir / token if state._pending_files_dir else None
+    pending.messages = []
+    voice = bool(first.voice or first.audio)
+    if voice:
+        kind = "voice"
+    else:
+        doc = first.document
+        kind = _classify_document((doc.mime_type or "").lower(), doc.file_name or "")
+    suffix = {"docx": ".docx", "doc": ".doc", "pdf": ".pdf", "text": ".txt", "voice": ".ogg"}[kind]
+    if first.audio:
+        suffix = Path(first.audio.file_name or "").suffix or ".mp3"
+    staged = directory / (token + suffix) if directory else None
+    if staged and staged.exists():
+        path = staged
+    else:
+        path = await _download_voice(first) if voice else (await _download_document(first))[0]
+        if staged:
+            directory.mkdir(parents=True, exist_ok=True)
+            try:
+                await asyncio.to_thread(
+                    atomic_write, staged, await asyncio.to_thread(path.read_bytes), None
+                )
+            finally:
+                path.unlink(missing_ok=True)
+            path = staged
+    if voice and private:
+        pending.pending_files = [path]
         text = ""
-    caption = message.caption or ""
-    combined = "\n\n".join(t for t in (caption, text) if t.strip())
-    if not combined.strip():
-        await update.effective_chat.send_message(
-            f"Could not extract any text from {fmt.upper()} — capturing as attachment with default routing."
+    elif voice:
+        if not state.config.openai_api_key:
+            raise RuntimeError("Voice transcription is disabled")
+        text = await asyncio.to_thread(transcribe, path, state.config.openai_api_key)
+        if not text:
+            raise RuntimeError("Transcription failed")
+        if directory:
+            pending.pending_files = [path]
+        else:
+            path.unlink(missing_ok=True)
+    elif kind == "text":
+        text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
+        if not directory:
+            path.unlink(missing_ok=True)
+    else:
+        pending.pending_files = [path]
+        extractor = {"pdf": extract_pdf_text, "docx": extract_docx_text, "doc": extract_doc_text}[
+            kind
+        ]
+        try:
+            text = await asyncio.to_thread(extractor, path)
+        except Exception:
+            log.exception("Document extraction failed")
+            text = ""
+    pending.extra_text = "\n\n".join(x for x in (first.caption, text) if x)
+    if not pending.extra_text.strip() and not pending.pending_files:
+        raise ValueError("Empty document")
+    return pending
+
+
+def _saved_keyboard(token: str, *, retry: bool = False, move: bool = True) -> InlineKeyboardMarkup:
+    buttons = [
+        InlineKeyboardButton("Open", callback_data=f"c|{token}|open"),
+        InlineKeyboardButton("Undo", callback_data=f"c|{token}|undo"),
+    ]
+    if move:
+        buttons.insert(1, InlineKeyboardButton("Move", callback_data=f"c|{token}|move"))
+    if retry:
+        buttons.append(InlineKeyboardButton("Retry", callback_data=f"c|{token}|retry"))
+    return InlineKeyboardMarkup([buttons])
+
+
+async def _run_job(state: BotState, tg: Bot, job: sqlite3.Row) -> None:
+    journal = state.journal
+    token = job["token"]
+    if job["owner"] not in state.config.allowed_user_ids:
+        journal.schedule(token, "blocked")
+        return
+    if job["status"] == "notify":
+        result = json.loads(job["result"])
+        operation = journal.operation(token)
+        if operation["status"] == "saved":
+            await _progress(
+                state,
+                tg,
+                token,
+                result["text"],
+                _saved_keyboard(
+                    token, retry=bool(operation["fallback"]), move=operation["before"] is None
+                ),
+            )
+        journal.schedule(token, "done")
+        return
+    replacement = None
+    if journal.operation(token):
+        pending = _PendingCapture([])
+    elif job["retry_of"]:
+        source = journal.operation(job["retry_of"])
+        if not source or source["status"] != "saved":
+            raise Conflict
+        replacement = state.config.base_dir / source["path"]
+        if read_current(replacement) != source["after"]:
+            raise Conflict
+        pending = _PendingCapture([], extra_text=source["source"])
+    else:
+        rows = journal.db.execute(
+            "SELECT payload FROM messages WHERE token=? ORDER BY message_id", (token,)
         )
-    forward_info = _extract_forward_info([message])
+        messages = [Message.de_json(json.loads(r[0]), tg) for r in rows]
+        if state.config.folder_first and not job["folder"]:
+            await _progress(
+                state,
+                tg,
+                token,
+                "Choose a folder:",
+                _folder_keyboard(token, state.config.categories),
+            )
+            journal.schedule(token, "waiting")
+            return
+        private = bool(job["folder"] and not state.permitted(state.config.base_dir / job["folder"]))
+        pending = await _prepare(state, messages, token, private)
+    path, folder = await _process_messages(
+        state,
+        pending.messages,
+        extra_text=pending.extra_text,
+        pending_files=pending.pending_files,
+        forward_info=pending.forward_info,
+        forced_folder=job["folder"],
+        token=token,
+        chat_id=job["chat"],
+        replace_path=replacement,
+    )
+    status = (
+        "Saved for review · enrichment failed" if journal.operation(token)["fallback"] else "Saved"
+    )
+    result = json.dumps({"text": f"{status} to {folder}/{path.name}"})
+    journal.schedule(token, "notify", result=result)
+    state._drop_pending_files(token)
+    state.ready.set()
+
+
+async def _capture_worker(state: BotState, tg: Bot) -> None:
+    while True:
+        job = state.journal.claim()
+        if not job:
+            state.ready.clear()
+            try:
+                async with asyncio.timeout(0.25):
+                    await state.ready.wait()
+            except TimeoutError:
+                pass
+            continue
+        try:
+            await _run_job(state, tg, job)
+        except Exception as exc:  # noqa: BLE001 - isolate each queued capture
+            message = _error_message(exc)
+            token = job["token"]
+            if job["status"] == "notify":
+                state.journal.schedule(
+                    token, "notify", delay=min(300, 2 ** min(job["attempts"], 8))
+                )
+            elif job["attempts"] < 2 and not isinstance(exc, (Conflict, ValueError)):
+                state.journal.schedule(token, "queued", delay=2 ** job["attempts"])
+            else:
+                state.journal.schedule(token, "failed")
+                try:
+                    keyboard = InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("Retry", callback_data=f"c|{token}|retry")]]
+                    )
+                    await _progress(state, tg, token, message + " Original retained.", keyboard)
+                except Exception:
+                    log.exception("Could not deliver retry button")
+
+
+async def _wiki_worker(state: BotState) -> None:
+    while True:
+        path, token, body = await state.entities.get()
+        try:
+            entities = await asyncio.to_thread(extract_entities, state.anthropic, path.stem, body)
+            async with state.writer:
+                if state.journal.operation(token)["status"] != "saved" or not is_available(path):
+                    continue
+                for entity in entities:
+                    target = entity_path(state.config.base_dir, entity)
+                    if not state.permitted(target) or (
+                        target.exists() and not is_available(target)
+                    ):
+                        continue
+                    written = await asyncio.to_thread(
+                        upsert_entity_page, state.config.base_dir, entity, path.stem
+                    )
+                    state.changed(written)
+        except Exception:
+            log.exception("Entity update failed")
+        finally:
+            state.entities.task_done()
+
+
+async def _index_worker(state: BotState) -> None:
+    while True:
+        try:
+            remaining = state._vault_loaded_at + VAULT_REFRESH_SECONDS - time.time()
+            if remaining <= 0:
+                async with state.writer:
+                    state._vault_index = await asyncio.to_thread(
+                        scan_vault, state.config.base_dir, state.ignore_dirs
+                    )
+                    state._vault_loaded_at = time.time()
+                if state._semantic_index.enabled:
+                    await asyncio.to_thread(state._semantic_index.refresh)
+                continue
+            try:
+                async with asyncio.timeout(remaining):
+                    await state.index_ready.wait()
+            except TimeoutError:
+                continue
+            await asyncio.sleep(0.1)
+            state.index_ready.clear()
+            paths, state.dirty = state.dirty, set()
+            if paths:
+                await asyncio.to_thread(state._semantic_index.update, paths)
+            elif state._semantic_index.enabled:
+                await asyncio.to_thread(state._semantic_index.refresh)
+        except Exception:
+            log.exception("Index update failed, scheduling reconciliation")
+            state._vault_loaded_at = 0
+            await asyncio.sleep(5)
+
+
+async def start_workers(state: BotState, tg: Bot) -> None:
+    with state.journal.db as db:
+        db.execute("""UPDATE jobs SET status=CASE WHEN result IS NULL THEN 'queued' ELSE 'notify' END
+                    WHERE status='running'""")
+    for job in state.journal.db.execute(
+        "SELECT token FROM jobs WHERE status='queued' AND receipt IS NULL"
+    ):
+        state.receipts.put_nowait(job["token"])
+    state.workers = [asyncio.create_task(_capture_worker(state, tg)) for _ in range(3)]
+    state.workers.extend(
+        [
+            asyncio.create_task(_index_worker(state)),
+            asyncio.create_task(_receipt_worker(state, tg)),
+            asyncio.create_task(_wiki_worker(state)),
+        ]
+    )
+
+
+async def stop_workers(state: BotState) -> None:
+    for worker in state.workers:
+        worker.cancel()
+    await asyncio.gather(*state.workers, return_exceptions=True)
+    state.workers.clear()
+
+
+async def _handle_file(state: BotState, update: Update, message: Message) -> None:
+    send = update.effective_chat.send_message
+    doc = message.document
+    if (
+        doc
+        and _classify_document((doc.mime_type or "").lower(), doc.file_name or "") == "unsupported"
+    ):
+        await send("Unsupported document type. Send a PDF, Word or text file.")
+        return
+    if not doc and not state.config.openai_api_key:
+        await send("Voice transcription is disabled.")
+        return
+    token = secrets.token_urlsafe(10)
+    await send("Reading file…" if doc else "Transcribing voice…")
+    pending = await _prepare(state, [message], token)
     await _ask_folder(
         state,
-        update.effective_chat.send_message,
-        [],
-        extra_text=combined,
-        pending_files=[file_path],
-        forward_info=forward_info,
+        send,
+        pending.messages,
+        extra_text=pending.extra_text,
+        pending_files=pending.pending_files,
+        forward_info=pending.forward_info,
+        owner=update.effective_user.id,
+        chat_id=update.effective_chat.id,
+        token=token,
     )
-
-
-async def _handle_text_document(state: BotState, update: Update, message: Message) -> None:
-    await update.effective_chat.send_message("Reading text file…")
-    file_path, _ = await _download_document(message)
-    try:
-        text = await asyncio.to_thread(
-            lambda: file_path.read_text(encoding="utf-8", errors="replace")
-        )
-    except Exception:
-        log.exception("Text read failed")
-        text = ""
-    finally:
-        file_path.unlink(missing_ok=True)
-    caption = message.caption or ""
-    combined = "\n\n".join(t for t in (caption, text) if t.strip())
-    if not combined.strip():
-        await update.effective_chat.send_message(
-            "File was empty — nothing to capture."
-        )
-        return
-    forward_info = _extract_forward_info([message])
-    await _ask_folder(
-        state,
-        update.effective_chat.send_message,
-        [],
-        extra_text=combined,
-        forward_info=forward_info,
-    )
-
-
-async def _handle_voice(state: BotState, update: Update, message: Message) -> None:
-    if not state.config.openai_api_key:
-        await update.effective_chat.send_message(
-            "Voice transcription not configured. Set OPENAI_API_KEY in .env to enable."
-        )
-        return
-    await update.effective_chat.send_message("Transcribing voice…")
-    audio_path = await _download_voice(message)
-    try:
-        text = await asyncio.to_thread(transcribe, audio_path, state.config.openai_api_key)
-    finally:
-        audio_path.unlink(missing_ok=True)
-    if not text:
-        await update.effective_chat.send_message("Could not transcribe the voice message.")
-        return
-    await _ask_folder(state, update.effective_chat.send_message, [], extra_text=text)
 
 
 async def _handle_single(state: BotState, update: Update, message: Message) -> None:
-    await _ask_folder(state, update.effective_chat.send_message, [message])
+    await _ask_folder(
+        state,
+        update.effective_chat.send_message,
+        [message],
+        owner=update.effective_user.id,
+        chat_id=update.effective_chat.id,
+    )
 
 
-async def _flush_group(
-    state: BotState, group_id: str, chat_id: int, app: Application
-) -> None:
+async def _flush_group(state: BotState, group_id: str, chat_id: int, app: Application) -> None:
     await asyncio.sleep(MEDIA_GROUP_DEBOUNCE)
     buf = state._media_groups.pop(group_id, None)
     if not buf or not buf.messages:
@@ -795,7 +1259,30 @@ async def _flush_group(
     async def send(text: str, **kwargs):
         await app.bot.send_message(chat_id, text, **kwargs)
 
-    await _ask_folder(state, send, buf.messages)
+    await _ask_folder(state, send, buf.messages, owner=chat_id, chat_id=chat_id)
+
+
+def _move_capture(state: BotState, path: Path, dest: Path, expected: bytes) -> Path:
+    state.journal.relative(dest / "attachments")
+    state.journal.relative(path)
+    if read_current(path) != expected:
+        raise Conflict
+    moved = move_note(path, dest) if path.parent != dest else path
+    clear_pending(moved)
+    with state.journal.db as db:
+        db.execute(
+            "UPDATE operations SET path=?,after=? WHERE path=? AND after=? AND status='saved'",
+            (
+                state.journal.relative(moved),
+                moved.read_bytes(),
+                state.journal.relative(path),
+                expected,
+            ),
+        )
+    state._last_capture = state.journal.latest()
+    state.changed(path)
+    state.changed(moved)
+    return moved
 
 
 def make_handlers(state: BotState):
@@ -827,12 +1314,10 @@ def make_handlers(state: BotState):
                     await _do_ask(update, body, prior_turns=list(thread.turns))
                     return
 
-        if message.voice or message.audio:
-            await _handle_voice(state, update, message)
+        if (state._state_dir or not state.config.folder_first) and _intake(state, update):
             return
-
-        if message.document:
-            await _handle_document(state, update, message)
+        if message.voice or message.audio or message.document:
+            await _handle_file(state, update, message)
             return
 
         group_id = message.media_group_id
@@ -862,7 +1347,7 @@ def make_handlers(state: BotState):
             "• /inbox — list notes flagged for review\n"
             "• /review — walk pending notes one at a time\n"
             "• /relink [folder] — refresh related-links (last note, or a whole folder)\n"
-            "• /undo — delete the last capture\n"
+            "• /undo – reverse the last capture if unchanged\n"
             "• /edit <new text> — replace the last capture's source\n"
             "• /redo (reply to a previous message) — regenerate with the higher-quality model\n"
             "• /refresh — reindex the vault"
@@ -871,7 +1356,7 @@ def make_handlers(state: BotState):
     async def on_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
             return
-        state.refresh_vault()
+        await asyncio.to_thread(state.refresh_vault)
         await update.effective_chat.send_message(
             f"Reindexed {len(state._vault_index.titles)} notes."
         )
@@ -890,14 +1375,25 @@ def make_handlers(state: BotState):
         original_text = target.text or target.caption or ""
         original_urls = extract_urls(original_text)
         existing: Path | None = None
-        for url in original_urls:
-            existing = state.vault_index().find_by_url(url.rstrip("/"))
-            if existing is not None:
-                break
+        recorded = state.journal.db.execute(
+            """SELECT o.path,o.status FROM messages m JOIN operations o USING(token)
+               WHERE m.chat=? AND m.message_id=?""",
+            (update.effective_chat.id, getattr(target, "message_id", None)),
+        ).fetchone()
+        if recorded:
+            if recorded["status"] != "saved":
+                await update.effective_chat.send_message("That capture is no longer available.")
+                return
+            existing = state.config.base_dir / recorded["path"]
+        elif original_urls:
+            existing = state.vault_index().find_by_url(original_urls[0])
+        if not original_text.strip():
+            await update.effective_chat.send_message("Reply to a text message or a link.")
+            return
 
         try:
             path, folder = await _process_messages(
-                state, [target], redo=True, delete_existing=existing
+                state, [target], redo=True, replace_path=existing, chat_id=update.effective_chat.id
             )
             chat_id = update.effective_chat.id if update.effective_chat else None
             if chat_id is not None:
@@ -905,7 +1401,7 @@ def make_handlers(state: BotState):
             await update.effective_chat.send_message(f"Re-saved to {folder}/{path.name}")
         except Exception as e:
             log.exception("Redo failed")
-            await update.effective_chat.send_message(f"Error: {e}")
+            await update.effective_chat.send_message(_error_message(e))
 
     async def on_folder_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -919,12 +1415,30 @@ def make_handlers(state: BotState):
             await query.answer()
             return
         _, token, idx_s = parts
-        pending = state._pending.pop(token, None)
+        job = state.journal.job(token)
+        if job:
+            if (job["owner"], job["chat"]) != (update.effective_user.id, update.effective_chat.id):
+                await query.answer("Unauthorized.", show_alert=True)
+                return
+            if not idx_s.isdecimal() or int(idx_s) >= len(state.config.categories):
+                await query.answer("Invalid choice.", show_alert=True)
+                return
+            if state.journal.retry(token, state.config.categories[int(idx_s)]):
+                state.ready.set()
+                await query.answer("Organizing")
+            else:
+                await query.answer("Already handled")
+            return
+        pending = state._pending.get(token)
         if pending is None:
             await query.answer("Expired — please resend.", show_alert=True)
             return
-        state.persist_pending()
+        if (pending.owner, pending.chat_id) != (update.effective_user.id, update.effective_chat.id):
+            await query.answer("Unauthorized.", show_alert=True)
+            return
         try:
+            if not idx_s.isdecimal():
+                raise ValueError
             chosen = state.config.categories[int(idx_s)]
         except (ValueError, IndexError):
             await query.answer("Invalid choice.", show_alert=True)
@@ -938,16 +1452,78 @@ def make_handlers(state: BotState):
                 forced_folder=chosen,
                 pending_files=pending.pending_files,
                 forward_info=pending.forward_info,
+                token=token,
+                chat_id=pending.chat_id,
             )
             chat_id = update.effective_chat.id if update.effective_chat else None
             if chat_id is not None:
                 state._last_capture[chat_id] = path
+            state.complete_pending(token)
             await query.edit_message_text(f"Saved to {folder}/{path.name}")
         except Exception as e:
             log.exception("Folder choice processing failed")
-            await query.edit_message_text(f"Error: {e}")
-        finally:
-            state._drop_pending_files(token)
+            await query.edit_message_text(_error_message(e))
+
+    async def on_capture_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        parts = (query.data or "").split("|")
+        if not _is_authorized(state, update) or len(parts) < 3:
+            await query.answer("Unauthorized.", show_alert=True)
+            return
+        _, token, action, *args = parts
+        job = state.journal.job(token)
+        chat = update.effective_chat
+        if not job or (job["owner"], job["chat"]) != (update.effective_user.id, chat.id):
+            await query.answer("Unauthorized.", show_alert=True)
+            return
+        if action == "retry":
+            operation = state.journal.operation(token)
+            if (job["status"] == "failed" and state.journal.retry(token)) or (
+                operation
+                and operation["fallback"]
+                and operation["status"] == "saved"
+                and state.journal.retry_enrichment(token)
+            ):
+                state.ready.set()
+                await query.answer("Retrying")
+            else:
+                await query.answer("Already handled")
+            return
+        row = state.journal.operation(token)
+        if not row or row["status"] != "saved":
+            await query.answer("Capture unavailable.", show_alert=True)
+            return
+        path = state.config.base_dir / row["path"]
+        await query.answer()
+        try:
+            state.journal.relative(path)
+            if action == "open":
+                link = _obsidian_link(state.config.base_dir.name, path, state.config.base_dir)
+                await chat.send_message(link, disable_web_page_preview=True)
+            elif action == "undo":
+                if state.journal.undo(chat.id, token):
+                    state.changed(path)
+                    state._last_capture = state.journal.latest()
+                    await query.edit_message_text("Capture undone.")
+            elif row["before"] is not None:
+                await chat.send_message("This updated an existing note. Move it in Obsidian.")
+            elif action == "move":
+                buttons = [
+                    [InlineKeyboardButton(cat, callback_data=f"c|{token}|mv|{i}")]
+                    for i, cat in enumerate(state.config.categories)
+                ]
+                await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup(buttons))
+            elif action == "mv" and len(args) == 1 and args[0].isdecimal():
+                dest = state.config.base_dir / state.config.categories[int(args[0])]
+                moved = _move_capture(state, path, dest, row["after"])
+                await query.edit_message_text(
+                    f"Saved to {moved.relative_to(state.config.base_dir)}",
+                    reply_markup=_saved_keyboard(token),
+                )
+        except (Conflict, IndexError, OSError):
+            await chat.send_message("The note changed or is unavailable. No further action taken.")
 
     async def on_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
@@ -999,7 +1575,7 @@ def make_handlers(state: BotState):
             )
         except Exception as e:
             log.exception("/ask failed")
-            await update.effective_chat.send_message(f"Error: {e}")
+            await update.effective_chat.send_message(_error_message(e))
             return
         body = result.answer
         if result.sources:
@@ -1016,9 +1592,7 @@ def make_handlers(state: BotState):
         new_turns = list(prior_turns or []) + [(question, result.answer)]
         if len(new_turns) > ASK_THREAD_MAX_TURNS:
             new_turns = new_turns[-ASK_THREAD_MAX_TURNS:]
-        state._ask_threads[(chat_id, sent_id)] = _AskThread(
-            turns=new_turns, created_at=time.time()
-        )
+        state._ask_threads[(chat_id, sent_id)] = _AskThread(turns=new_turns, created_at=time.time())
 
     async def on_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
@@ -1036,24 +1610,19 @@ def make_handlers(state: BotState):
         if not _is_authorized(state, update):
             return
         chat_id = update.effective_chat.id if update.effective_chat else None
-        path = state._last_capture.pop(chat_id, None) if chat_id is not None else None
-        if path is None:
-            await update.effective_chat.send_message("Nothing to undo.")
-            return
-        if not path.exists():
-            await update.effective_chat.send_message(
-                f"Last capture {path.name} no longer exists."
-            )
-            return
-        try:
-            path.unlink()
-        except OSError as e:
-            await update.effective_chat.send_message(f"Could not delete: {e}")
-            return
-        state.invalidate_vault_cache()
-        await update.effective_chat.send_message(
-            f"Deleted {path.parent.name}/{path.name}"
-        )
+        async with state.writer:
+            try:
+                path = state.journal.undo(chat_id)
+            except (Conflict, OSError):
+                text = "Cannot undo safely. The note changed or is unavailable."
+            else:
+                if path:
+                    state.changed(path)
+                    state._last_capture = state.journal.latest()
+                    text = f"Undone: {path.name}"
+                else:
+                    text = "Nothing to undo."
+        await update.effective_chat.send_message(text)
 
     async def on_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
@@ -1071,32 +1640,23 @@ def make_handlers(state: BotState):
                 "No recent capture to edit. Send a new message instead."
             )
             return
-        old_folder = old_path.parent.name
-        try:
-            old_path.unlink()
-        except OSError as e:
-            await update.effective_chat.send_message(f"Could not remove old note: {e}")
-            return
-        state.invalidate_vault_cache()
         try:
             path, folder = await _process_messages(
-                state, [], extra_text=new_text, forced_folder=old_folder
+                state, [], extra_text=new_text, replace_path=old_path, chat_id=chat_id
             )
             if chat_id is not None:
                 state._last_capture[chat_id] = path
-            await update.effective_chat.send_message(
-                f"Edited → {folder}/{path.name}"
-            )
+            await update.effective_chat.send_message(f"Edited → {folder}/{path.name}")
         except Exception as e:
             log.exception("/edit failed")
-            await update.effective_chat.send_message(f"Error: {e}")
+            await update.effective_chat.send_message(_error_message(e))
 
-    async def _send_review_card(
-        send: Callable[..., Awaitable], path: Path
-    ) -> None:
+    async def _send_review_card(send: Callable[..., Awaitable], path: Path, update: Update) -> None:
         state._cleanup_review_items()
         token = secrets.token_urlsafe(8)
-        state._review_items[token] = _ReviewItem(path=path, created_at=time.time())
+        state._review_items[token] = _ReviewItem(
+            path, update.effective_user.id, update.effective_chat.id, path.read_bytes(), time.time()
+        )
         preview_text = preview(path, max_lines=6)
         rel = path.parent.name if path.parent != state.config.base_dir else "/"
         header = f"📥 *Review:* {path.stem}\n_(in {rel})_"
@@ -1130,7 +1690,7 @@ def make_handlers(state: BotState):
         if not pending:
             await update.effective_chat.send_message("Nothing to review.")
             return
-        await _send_review_card(update.effective_chat.send_message, pending[0])
+        await _send_review_card(update.effective_chat.send_message, pending[0], update)
 
     async def on_review_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -1144,24 +1704,30 @@ def make_handlers(state: BotState):
             await query.answer()
             return
         token, action = parts[1], parts[2]
-        item = state._review_items.pop(token, None)
-        if item is None or not item.path.exists():
+        state._cleanup_review_items()
+        item = state._review_items.get(token)
+        if item and (
+            item.owner != update.effective_user.id or item.chat_id != update.effective_chat.id
+        ):
+            await query.answer("Unauthorized.", show_alert=True)
+            return
+        state._review_items.pop(token, None)
+        if item is None or not is_available(item.path) or item.path.read_bytes() != item.version:
             await query.answer("Expired or note missing.", show_alert=True)
             try:
                 await query.edit_message_text("Review item expired — run /review again.")
-            except Exception:
-                pass
+            except BadRequest:
+                log.info("Review card no longer editable")
             return
         await query.answer()
         path = item.path
         try:
             if action == "mark":
-                clear_pending(path)
-                state.invalidate_vault_cache()
+                _move_capture(state, path, path.parent, item.version)
                 result_msg = f"✅ Marked reviewed: {path.stem}"
             elif action == "del":
                 path.unlink()
-                state.invalidate_vault_cache()
+                state.changed(path)
                 result_msg = f"🗑 Deleted: {path.stem}"
             elif action == "skip":
                 result_msg = f"⏭ Skipped: {path.stem}"
@@ -1172,9 +1738,7 @@ def make_handlers(state: BotState):
                     await query.edit_message_text("Invalid category.")
                     return
                 target_dir = state.config.base_dir / cat
-                clear_pending(path)
-                moved = move_note(path, target_dir)
-                state.invalidate_vault_cache()
+                moved = _move_capture(state, path, target_dir, item.version)
                 result_msg = f"📂 Moved to {cat}/{moved.name}"
             else:
                 await query.edit_message_text("Unknown action.")
@@ -1182,7 +1746,7 @@ def make_handlers(state: BotState):
             await query.edit_message_text(result_msg)
         except Exception as e:
             log.exception("Review action failed")
-            await query.edit_message_text(f"Error: {e}")
+            await query.edit_message_text(_error_message(e))
             return
 
         # Advance to the next pending item, if any.
@@ -1193,7 +1757,7 @@ def make_handlers(state: BotState):
         # Filter the just-processed path in case of race.
         remaining = [p for p in remaining if p != path]
         if remaining:
-            await _send_review_card(chat.send_message, remaining[0])
+            await _send_review_card(chat.send_message, remaining[0], update)
         else:
             await chat.send_message("✨ Inbox cleared — nothing left to review.")
 
@@ -1217,48 +1781,41 @@ def make_handlers(state: BotState):
                     "No recent capture in this chat. Try `/relink <folder>`."
                 )
                 return
-            changed, titles = await asyncio.to_thread(
-                relink_note, last, state._semantic_index
-            )
+            changed, titles = await asyncio.to_thread(relink_note, last, state._semantic_index)
             if changed:
+                state.changed(last)
                 links = " · ".join(f"[[{t}]]" for t in titles) or "(none)"
                 await update.effective_chat.send_message(
                     f"Relinked {last.stem}: {links}",
                     disable_web_page_preview=True,
                 )
             else:
-                await update.effective_chat.send_message(
-                    f"No change for {last.stem}."
-                )
+                await update.effective_chat.send_message(f"No change for {last.stem}.")
             return
 
         # Folder mode.
         folder_dir = state.config.base_dir / target_arg
-        if not folder_dir.is_dir():
-            await update.effective_chat.send_message(
-                f"Folder not found: {target_arg}"
-            )
+        if (
+            ".." in Path(target_arg).parts
+            or not folder_dir.is_dir()
+            or not state.permitted(folder_dir)
+        ):
+            await update.effective_chat.send_message(f"Folder not found: {target_arg}")
             return
         notes = [p for p in folder_dir.glob("*.md") if is_available(p)]
         if not notes:
-            await update.effective_chat.send_message(
-                f"No notes in {target_arg}."
-            )
+            await update.effective_chat.send_message(f"No notes in {target_arg}.")
             return
-        await update.effective_chat.send_message(
-            f"Relinking {len(notes)} note(s) in {target_arg}…"
-        )
+        await update.effective_chat.send_message(f"Relinking {len(notes)} note(s) in {target_arg}…")
         changed_count = 0
         for p in notes:
             try:
-                changed, _ = await asyncio.to_thread(
-                    relink_note, p, state._semantic_index
-                )
+                changed, _ = await asyncio.to_thread(relink_note, p, state._semantic_index)
                 if changed:
+                    state.changed(p)
                     changed_count += 1
             except Exception:
                 log.exception("relink failed for %s", p)
-        state.invalidate_vault_cache()
         await update.effective_chat.send_message(
             f"Done. Updated {changed_count}/{len(notes)} note(s)."
         )
@@ -1271,14 +1828,23 @@ def make_handlers(state: BotState):
             "Rebuilding vault: snapshotting to git, merging duplicates, "
             "rebuilding entity pages… this may take a minute."
         )
-        committed = await asyncio.to_thread(
-            gitsafe.snapshot, base_dir, "engram: pre-rebuild snapshot"
-        )
+        if any(not state.permitted(base_dir / folder) for folder in ENTITY_TYPE_FOLDERS.values()):
+            await update.effective_chat.send_message(
+                "Rebuild stopped. An entity directory is private or unavailable."
+            )
+            return
+        await asyncio.to_thread(gitsafe.snapshot, base_dir, "engram: pre-rebuild snapshot")
 
+        snapshot = await asyncio.to_thread(gitsafe.verified_snapshot, base_dir)
+        if not snapshot:
+            await update.effective_chat.send_message(
+                "Rebuild stopped. Could not verify a complete Git snapshot."
+            )
+            return
         merges = 0
         if state._semantic_index.enabled:
             await asyncio.to_thread(state._semantic_index.refresh)
-            note_paths = _vault_note_paths(base_dir)
+            note_paths = [p for p in _vault_note_paths(base_dir) if state.permitted(p)]
             merges = await asyncio.to_thread(
                 merge_duplicate_notes,
                 base_dir,
@@ -1288,27 +1854,41 @@ def make_handlers(state: BotState):
             )
 
         notes = [
-            (p.stem, load_note_body(p)) for p in _vault_note_paths(base_dir)
+            (p.stem, load_note_body(p)) for p in _vault_note_paths(base_dir) if state.permitted(p)
         ]
         entity_pages = await asyncio.to_thread(
             rebuild_entity_pages, base_dir, state.anthropic, notes
         )
-        state.invalidate_vault_cache()
-        await asyncio.to_thread(
-            gitsafe.snapshot, base_dir, "engram: post-rebuild"
-        )
-        snap = "snapshot saved" if committed else "no snapshot (git unavailable or clean)"
+        await asyncio.to_thread(state.refresh_vault)
+        await asyncio.to_thread(gitsafe.snapshot, base_dir, "engram: post-rebuild")
         await update.effective_chat.send_message(
-            f"Rebuild done. Merged {merges} duplicate note(s); "
-            f"wrote {entity_pages} entity page(s). Pre-rebuild {snap}; "
-            "revert with `git -C <vault> reset --hard HEAD~` if it looks wrong."
+            f"Rebuild done. Merged {merges} duplicate note(s). "
+            f"Wrote {entity_pages} entity page(s). Pre-rebuild snapshot {snapshot}."
         )
 
+    def serialized(handler: Callable) -> Callable:
+        async def call(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+            async with state.writer:
+                await handler(update, context)
+
+        return call
+
     return (
-        on_message, on_start, on_refresh, on_redo, on_folder_choice,
-        on_search, on_ask, on_undo, on_edit,
-        on_inbox, on_review, on_review_choice,
-        on_relink, on_rebuild,
+        on_message,
+        on_start,
+        serialized(on_refresh),
+        on_redo,
+        on_folder_choice,
+        on_search,
+        on_ask,
+        on_undo,
+        on_edit,
+        on_inbox,
+        on_review,
+        serialized(on_review_choice),
+        serialized(on_relink),
+        serialized(on_rebuild),
+        serialized(on_capture_action),
     )
 
 
@@ -1334,15 +1914,42 @@ def main() -> None:
     log.info("Logging to file: %s", log_path)
     state_dir = Path(os.environ.get("ENGRAM_STATE_DIR", DEFAULT_STATE_DIR)).expanduser()
     state = BotState(config, state_dir=state_dir)
-    state.refresh_vault()
+    state._vault_index = scan_vault(config.base_dir, state.ignore_dirs)
+    state._vault_loaded_at = time.time()
 
-    app = Application.builder().token(config.telegram_token).build()
+    async def start(app: Application) -> None:
+        await start_workers(state, app.bot)
+        if state._semantic_index.enabled:
+            state.index_ready.set()
+
+    async def stop(app: Application) -> None:
+        await stop_workers(state)
+
+    app = (
+        Application.builder()
+        .token(config.telegram_token)
+        .update_queue(CaptureQueue(state))
+        .post_init(start)
+        .post_stop(stop)
+        .build()
+    )
     state.load_pending(app.bot)
     (
-        on_message, on_start, on_refresh, on_redo, on_folder_choice,
-        on_search, on_ask, on_undo, on_edit,
-        on_inbox, on_review, on_review_choice,
-        on_relink, on_rebuild,
+        on_message,
+        on_start,
+        on_refresh,
+        on_redo,
+        on_folder_choice,
+        on_search,
+        on_ask,
+        on_undo,
+        on_edit,
+        on_inbox,
+        on_review,
+        on_review_choice,
+        on_relink,
+        on_rebuild,
+        on_capture_action,
     ) = make_handlers(state)
 
     app.add_handler(CommandHandler("start", on_start))
@@ -1357,6 +1964,7 @@ def main() -> None:
     app.add_handler(CommandHandler("relink", on_relink))
     app.add_handler(CommandHandler("rebuild", on_rebuild))
     app.add_handler(CallbackQueryHandler(on_folder_choice, pattern=r"^f\|"))
+    app.add_handler(CallbackQueryHandler(on_capture_action, pattern=r"^c\|"))
     app.add_handler(CallbackQueryHandler(on_review_choice, pattern=r"^r\|"))
     app.add_handler(
         MessageHandler(
@@ -1376,7 +1984,7 @@ def main() -> None:
         config.categories,
         "enabled" if config.openai_api_key else "disabled",
     )
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=["message", "callback_query"])
 
 
 if __name__ == "__main__":

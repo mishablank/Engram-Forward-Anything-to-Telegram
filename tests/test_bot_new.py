@@ -21,6 +21,7 @@ def _make_state(tmp_path: Path, monkeypatch) -> bot_module.BotState:
         allowed_user_ids={42},
         base_dir=tmp_path,
         categories=DEFAULT_CATEGORIES,
+        folder_first=True,
     )
     state = bot_module.BotState(cfg)
     state._vault_index = VaultIndex()
@@ -54,7 +55,7 @@ def _fake_message(
 
 
 def _fake_update(message, user_id=42, chat_id=999):
-    chat = SimpleNamespace(id=chat_id, send_message=AsyncMock())
+    chat = SimpleNamespace(type="private", id=chat_id, send_message=AsyncMock())
     user = SimpleNamespace(id=user_id)
     return SimpleNamespace(
         effective_user=user,
@@ -72,7 +73,7 @@ def _fake_callback_update(data: str, user_id=42, chat_id=999):
     )
     return SimpleNamespace(
         effective_user=SimpleNamespace(id=user_id),
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=SimpleNamespace(type="private", id=chat_id),
         effective_message=None,
         callback_query=query,
     )
@@ -206,8 +207,7 @@ async def test_edit_replaces_last_capture_in_same_folder(tmp_path: Path, monkeyp
     await on_edit(edit_update, SimpleNamespace(args=["new", "corrected", "text"]))
 
     new_path = state._last_capture[999]
-    assert new_path != first_path
-    assert not first_path.exists()
+    assert new_path == first_path  # Stable paths preserve incoming wikilinks.
     # Same folder as the original capture
     assert new_path.parent.name == "Crypto"
     assert "rewritten" in new_path.read_text(encoding="utf-8")

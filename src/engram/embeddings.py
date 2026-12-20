@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Protocol
+from typing import Protocol
 
 import numpy as np
 
@@ -15,8 +17,9 @@ from .vault import (
     SNIPPET_WINDOW,
     SearchHit,
     _extract_tags,
-    is_available,
     _strip_frontmatter,
+    excluded,
+    is_available,
     search_vault,
 )
 
@@ -57,7 +60,7 @@ def _surface_text(path: Path) -> str:
     except OSError:
         return path.stem
     fm = FRONTMATTER_RE.match(text)
-    body = text[fm.end():] if fm else text
+    body = text[fm.end() :] if fm else text
     paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()][:2]
     tags = _extract_tags(text)
     parts: list[str] = [path.stem]
@@ -88,12 +91,6 @@ def _normalize(matrix: np.ndarray) -> np.ndarray:
 
 
 @dataclass
-class _CachedRow:
-    mtime: float
-    text_hash: str
-
-
-@dataclass
 class NearestHit:
     path: Path
     score: float
@@ -120,7 +117,9 @@ class SemanticIndex:
         self.db_path = db_path or (self.base_dir / DB_RELATIVE_PATH)
         self._paths: list[Path] = []
         self._matrix: np.ndarray | None = None  # normalized (N, dim)
-        self._dim: int | None = embedder.dim if embedder is not None else None
+        self._mutations = threading.Lock()
+        self._snapshot = threading.Lock()
+        self._loaded = False
         self._ensure_db()
 
     @property
@@ -129,6 +128,10 @@ class SemanticIndex:
 
     def _ensure_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.db_path.is_symlink():
+            raise ValueError("Embedding cache cannot be a symlink")
+        if not self.db_path.exists():
+            self.db_path.touch(mode=0o600)
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
@@ -142,20 +145,9 @@ class SemanticIndex:
                 """
             )
 
-    def _load_cache(self) -> dict[str, _CachedRow]:
-        with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                "SELECT path, mtime, text_hash FROM embeddings"
-            ).fetchall()
-        return {p: _CachedRow(mtime=m, text_hash=h) for p, m, h in rows}
-
     def _iter_vault_notes(self) -> Iterable[Path]:
         for path in self.base_dir.rglob("*.md"):
-            rel_parts = path.relative_to(self.base_dir).parts
-            if any(part in self.ignore_dirs for part in rel_parts):
-                continue
-            if rel_parts and rel_parts[0].startswith("."):
-                # Skip hidden directories like our own .tg-obsidian-bot/
+            if excluded(path, self.base_dir, self.ignore_dirs):
                 continue
             if not is_available(path):
                 log.warning("Skipping unavailable iCloud file: %s", path)
@@ -163,118 +155,144 @@ class SemanticIndex:
             yield path
 
     def refresh(self) -> None:
-        """Sync the SQLite cache to the current vault state. Idempotent."""
+        """Reconcile external changes, pruning paths that are no longer eligible."""
+        with self._mutations:
+            self._sync(self._iter_vault_notes(), full=True)
+
+    def update(self, paths: Iterable[Path]) -> None:
+        """Apply a batch of writes, renames or removals without walking the vault."""
+        with self._mutations:
+            self._sync(set(paths), full=False)
+
+    def _sync(self, paths: Iterable[Path], *, full: bool) -> None:
         if not self.enabled:
-            self._paths = []
-            self._matrix = None
+            self._paths, self._matrix = [], None
             return
-
-        cached = self._load_cache()
-        current_rel: list[str] = []
-        to_embed: list[tuple[str, float, str, str]] = []  # (rel, mtime, hash, surface)
-
-        for path in self._iter_vault_notes():
-            rel = path.relative_to(self.base_dir).as_posix()
-            current_rel.append(rel)
-            mtime = path.stat().st_mtime
-            surface = _surface_text(path)
-            text_hash = _hash(surface)
-            row = cached.get(rel)
-            if row is None or row.text_hash != text_hash:
-                to_embed.append((rel, mtime, text_hash, surface))
-
-        if to_embed:
-            log.info("SemanticIndex: embedding %d new/changed notes", len(to_embed))
-            with sqlite3.connect(self.db_path) as conn:
-                for i in range(0, len(to_embed), EMBED_BATCH_SIZE):
-                    batch = to_embed[i : i + EMBED_BATCH_SIZE]
-                    vectors = self.embedder.embed([row[3] for row in batch])
-                    if len(vectors) != len(batch):
-                        raise RuntimeError(
-                            f"Embedder returned {len(vectors)} vectors for "
-                            f"{len(batch)} inputs"
-                        )
-                    for (rel, mtime, text_hash, _), vec in zip(batch, vectors):
-                        conn.execute(
-                            "INSERT OR REPLACE INTO embeddings "
-                            "(path, mtime, text_hash, dim, vector) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (rel, mtime, text_hash, len(vec), _vector_to_blob(vec)),
-                        )
-                conn.commit()
-
-        # Prune deleted notes.
-        current_set = set(current_rel)
-        stale = [rel for rel in cached if rel not in current_set]
-        if stale:
+        if not full and not self._loaded:
+            self._sync(self._iter_vault_notes(), full=True)
+            return
+        changed = []
+        touched = set()
+        current = set()
+        with sqlite3.connect(self.db_path) as conn:
+            for path in paths:
+                rel = path.relative_to(self.base_dir).as_posix()
+                touched.add(rel)
+                if excluded(path, self.base_dir, self.ignore_dirs) or not is_available(path):
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                current.add(rel)
+                # ctime catches same-size rewrites that preserve mtime.
+                stamp = float(getattr(stat, "st_ctime_ns", stat.st_mtime))
+                row = conn.execute(
+                    "SELECT mtime,text_hash,dim FROM embeddings WHERE path=?", (rel,)
+                ).fetchone()
+                if row and row[0] == stamp and row[2] == self.embedder.dim:
+                    continue
+                text = _surface_text(path)
+                digest = _hash(text)
+                if row and row[1] == digest and row[2] == self.embedder.dim:
+                    conn.execute("UPDATE embeddings SET mtime=? WHERE path=?", (stamp, rel))
+                    continue
+                changed.append((rel, stamp, digest, text))
+            if full:
+                touched = {row[0] for row in conn.execute("SELECT path FROM embeddings")}
+            removed = touched - current
+            conn.executemany("DELETE FROM embeddings WHERE path=?", [(rel,) for rel in removed])
+        vectors = {}
+        for i in range(0, len(changed), EMBED_BATCH_SIZE):
+            batch = changed[i : i + EMBED_BATCH_SIZE]
+            encoded = self.embedder.embed([item[3] for item in batch])
+            if len(encoded) != len(batch) or any(len(vec) != self.embedder.dim for vec in encoded):
+                raise ValueError("Invalid embedding batch")
+            for (rel, stamp, digest, _), vec in zip(batch, encoded):
+                vectors[rel] = (stamp, digest, vec)
+        if vectors:
             with sqlite3.connect(self.db_path) as conn:
                 conn.executemany(
-                    "DELETE FROM embeddings WHERE path = ?",
-                    [(r,) for r in stale],
+                    "INSERT OR REPLACE INTO embeddings VALUES (?,?,?,?,?)",
+                    [
+                        (rel, stamp, digest, len(vec), _vector_to_blob(vec))
+                        for rel, (stamp, digest, vec) in vectors.items()
+                    ],
                 )
-                conn.commit()
-
-        self._reload_matrix()
+        if full:
+            self._reload_matrix()
+            self._loaded = True
+        elif vectors or removed:
+            replace = {self.base_dir / rel for rel in removed | vectors.keys()}
+            keep = [i for i, path in enumerate(self._paths) if path not in replace]
+            paths = [self._paths[i] for i in keep]
+            chunks = [self._matrix[keep]] if keep else []
+            if vectors:
+                paths.extend(self.base_dir / rel for rel in vectors)
+                chunks.append(
+                    _normalize(np.asarray([x[2] for x in vectors.values()], dtype=np.float32))
+                )
+            with self._snapshot:
+                self._paths = paths
+                self._matrix = np.vstack(chunks) if chunks else None
 
     def _reload_matrix(self) -> None:
         with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                "SELECT path, vector FROM embeddings ORDER BY path"
-            ).fetchall()
-        if not rows:
-            self._paths = []
-            self._matrix = None
-            return
-        self._paths = [self.base_dir / r[0] for r in rows]
-        vectors = np.vstack([_blob_to_vector(r[1]) for r in rows])
-        self._dim = vectors.shape[1]
-        self._matrix = _normalize(vectors.astype(np.float32))
+            rows = conn.execute("SELECT path, vector FROM embeddings ORDER BY path").fetchall()
+        with self._snapshot:
+            self._paths = [self.base_dir / r[0] for r in rows]
+            self._matrix = (
+                _normalize(np.vstack([_blob_to_vector(r[1]) for r in rows])) if rows else None
+            )
 
     def nearest(self, query: str, k: int = 5) -> list[NearestHit]:
-        if not self.enabled or self._matrix is None or not self._paths:
+        with self._snapshot:
+            paths, matrix = self._paths, self._matrix
+        if not self.enabled or matrix is None or not paths:
             return []
         query_vec = self.embedder.embed([query])
         if not query_vec:
             return []
         q = np.asarray(query_vec[0], dtype=np.float32)
-        if q.shape[0] != self._matrix.shape[1]:
+        if q.shape[0] != matrix.shape[1]:
             log.warning(
                 "SemanticIndex: query dim %d != stored dim %d; rebuild cache",
-                q.shape[0], self._matrix.shape[1],
+                q.shape[0],
+                matrix.shape[1],
             )
             return []
         q = q / (np.linalg.norm(q) or 1.0)
-        scores = self._matrix @ q
+        scores = matrix @ q
         if k >= len(scores):
             order = np.argsort(-scores)
         else:
             top = np.argpartition(-scores, k)[:k]
             order = top[np.argsort(-scores[top])]
-        return [NearestHit(path=self._paths[i], score=float(scores[i])) for i in order]
+        return [NearestHit(path=paths[i], score=float(scores[i])) for i in order]
 
-    def nearest_excluding(
-        self, query: str, exclude: Path, k: int = 5
-    ) -> list[NearestHit]:
+    def nearest_excluding(self, query: str, exclude: Path, k: int = 5) -> list[NearestHit]:
         hits = self.nearest(query, k=k + 1)
         return [h for h in hits if h.path != exclude][:k]
 
     def nearest_for_path(self, path: Path, k: int = 5) -> list[NearestHit]:
         """Use the cached vector for `path` (no re-embedding) to find neighbours."""
-        if not self.enabled or self._matrix is None or not self._paths:
+        with self._snapshot:
+            paths, matrix = self._paths, self._matrix
+        if not self.enabled or matrix is None or not paths:
             return []
         try:
-            idx = self._paths.index(path)
+            idx = paths.index(path)
         except ValueError:
             return []
-        q = self._matrix[idx]
-        scores = self._matrix @ q
+        q = matrix[idx]
+        scores = matrix @ q
         scores[idx] = -np.inf  # exclude self
         take = min(k, len(scores) - 1)
         if take <= 0:
             return []
         top = np.argpartition(-scores, take)[:take]
         order = top[np.argsort(-scores[top])]
-        return [NearestHit(path=self._paths[i], score=float(scores[i])) for i in order]
+        return [NearestHit(path=paths[i], score=float(scores[i])) for i in order]
 
 
 RRF_K = 60
@@ -304,7 +322,10 @@ def hybrid_search(
     semantic_index: SemanticIndex | None = None,
 ) -> list[SearchHit]:
     """BM25-only when semantic_index is None or disabled; otherwise RRF fusion of both."""
-    bm25 = search_vault(base_dir, query, k=max(k, 10))
+    ignore = (
+        semantic_index.ignore_dirs if isinstance(semantic_index, SemanticIndex) else IGNORE_DIRS
+    )
+    bm25 = search_vault(base_dir, query, k=max(k, 10), ignore_dirs=ignore)
     if semantic_index is None or not semantic_index.enabled:
         return bm25[:k]
 

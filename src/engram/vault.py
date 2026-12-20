@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import bisect
+import heapq
+import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-import logging
 from pathlib import Path
 
 TAG_RE = re.compile(r"(?:^|\s)#([A-Za-z][\w/-]*)")
@@ -34,6 +36,71 @@ class VaultIndex:
     tags: list[str] = field(default_factory=list)
     url_to_path: dict[str, Path] = field(default_factory=dict)
     norm_title_to_path: dict[str, Path] = field(default_factory=dict)
+
+    _records: dict[Path, tuple] = field(default_factory=dict, compare=False, repr=False)
+    _owners: dict[tuple[str, str], set[Path]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+    _counts: Counter[str] = field(default_factory=Counter, compare=False, repr=False)
+
+    def update(self, path: Path, *, batch: bool = False) -> None:
+        old = self._records.get(path)
+        try:
+            stat = path.stat()
+            if _is_dataless(stat) or path.is_symlink():
+                raise OSError
+            stamp = (stat.st_mtime, getattr(stat, "st_ctime_ns", 0), getattr(stat, "st_size", 0))
+            if old and old[0] == stamp:
+                return
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = None
+        changed = set()
+        if old:
+            _, keys, tags = self._records.pop(path)
+            self.titles.pop(bisect.bisect_left(self.titles, path.stem))
+            self._counts.subtract(tags)
+            for key in keys:
+                self._owners[key].discard(path)
+            changed.update(keys)
+        if text is not None:
+            tags = _extract_tags(text)
+            keys = {("title", _normalize_title(path.stem))}
+            heading = re.search(r"^#\s+(.+)$", _strip_frontmatter(text), re.MULTILINE)
+            if heading:
+                keys.add(("title", _normalize_title(heading[1])))
+            keys.update(("url", u) for u in _extract_urls(text))
+            self._records[path] = (stamp, keys, tags)
+            for key in keys:
+                self._owners.setdefault(key, set()).add(path)
+            self._counts.update(tags)
+            bisect.insort(self.titles, path.stem)
+            changed.update(keys)
+        for key in changed:
+            target = self.url_to_path if key[0] == "url" else self.norm_title_to_path
+            paths = self._owners[key]
+            if paths:
+                target[key[1]] = max(paths, key=lambda p: (self._records[p][0][0], p))
+            else:
+                del self._owners[key]
+                target.pop(key[1], None)
+        if not batch:
+            self.update_tags()
+
+    def update_tags(self) -> None:
+        self.tags = sorted(
+            (t for t, n in self._counts.items() if n > 0), key=lambda t: (-self._counts[t], t)
+        )[:200]
+
+    def context(self, query: str, limit: int = 25) -> VaultIndex:
+        if len(self.titles) <= limit:
+            return VaultIndex(titles=list(self.titles), tags=self.tags)
+        terms = set(re.findall(r"\w{3,}", query.lower()))
+
+        def score(title: str) -> int:
+            return len(terms.intersection(re.findall(r"\w{3,}", title.lower())))
+
+        return VaultIndex(titles=heapq.nlargest(limit, self.titles, key=score), tags=self.tags)
 
     def find_by_url(self, url: str) -> Path | None:
         return self.url_to_path.get(url.rstrip("/"))
@@ -124,66 +191,44 @@ def _extract_frontmatter_fields(text: str) -> tuple[set[str], set[str]]:
 def _extract_tags(text: str) -> list[str]:
     tags, _ = _extract_frontmatter_fields(text)
     fm_match = FRONTMATTER_RE.match(text)
-    body = text[fm_match.end():] if fm_match else text
+    body = text[fm_match.end() :] if fm_match else text
     for m in TAG_RE.finditer(body):
         tags.add(m.group(1))
     return sorted(tags)
 
 
 def _extract_urls(text: str) -> set[str]:
-    """All URLs: from frontmatter and from body (e.g. `> Source:` lines)."""
     _, urls = _extract_frontmatter_fields(text)
-    fm_match = FRONTMATTER_RE.match(text)
-    body = text[fm_match.end():] if fm_match else text
-    for m in URL_IN_TEXT_RE.findall(body):
-        urls.add(m.rstrip(".,;:!?").rstrip("/"))
+    for link in re.findall(r"^> Source: (https?://\S+)", text, re.MULTILINE):
+        urls.add(link.rstrip(".,;:!?/"))
     return urls
 
 
-def scan_vault(root: Path, ignore_dirs: tuple[str, ...] = ("attachments",)) -> VaultIndex:
-    titles: list[str] = []
-    tag_counter: Counter[str] = Counter()
-    url_to_path: dict[str, Path] = {}
-    norm_title_to_path: dict[str, Path] = {}
-
-    paths: list[tuple[float, Path]] = []
-    for path in root.rglob("*.md"):
-        if any(part in ignore_dirs for part in path.relative_to(root).parts):
-            continue
-        try:
-            stat_result = path.stat()
-            if _is_dataless(stat_result):
-                log.warning("Skipping unavailable iCloud file: %s", path)
-                continue
-        except OSError:
-            continue
-        paths.append((stat_result.st_mtime, path))
-
-    for _, path in sorted(paths):
-        titles.append(path.stem)
-        norm_title_to_path[_normalize_title(path.stem)] = path
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for tag in _extract_tags(text):
-            tag_counter[tag] += 1
-        for url in _extract_urls(text):
-            url_to_path[url] = path  # later (more recent) wins
-
-    titles.sort()
-    top_tags = [t for t, _ in tag_counter.most_common(200)]
-    return VaultIndex(
-        titles=titles,
-        tags=top_tags,
-        url_to_path=url_to_path,
-        norm_title_to_path=norm_title_to_path,
+def excluded(path: Path, root: Path, ignore_dirs: tuple[str, ...]) -> bool:
+    rel = path.relative_to(root)
+    try:
+        symlink = path.is_symlink()
+    except OSError:
+        return True
+    return (
+        symlink
+        or any(p.startswith(".") for p in rel.parts)
+        or any(folder in rel.parts or rel.is_relative_to(folder) for folder in ignore_dirs)
     )
+
+
+def scan_vault(root: Path, ignore_dirs: tuple[str, ...] = ("attachments",)) -> VaultIndex:
+    index = VaultIndex()
+    for path in root.rglob("*.md"):
+        if not excluded(path, root, ignore_dirs):
+            index.update(path, batch=True)
+    index.update_tags()
+    return index
 
 
 def _strip_frontmatter(text: str) -> str:
     fm_match = FRONTMATTER_RE.match(text)
-    return text[fm_match.end():] if fm_match else text
+    return text[fm_match.end() :] if fm_match else text
 
 
 def _make_snippet(body: str, terms: list[str]) -> str:
@@ -216,8 +261,7 @@ def search_vault(
         return []
     hits: list[SearchHit] = []
     for path in root.rglob("*.md"):
-        rel_parts = path.relative_to(root).parts
-        if any(part in ignore_dirs for part in rel_parts):
+        if excluded(path, root, ignore_dirs):
             continue
         try:
             if _is_dataless(path.stat()):

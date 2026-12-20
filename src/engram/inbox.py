@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import logging
 import re
-import shutil
 from pathlib import Path
 
+from .journal import Conflict, atomic_write, read_current
 from .vault import FRONTMATTER_RE, is_available
 
 log = logging.getLogger(__name__)
@@ -65,8 +65,8 @@ def clear_pending(path: Path) -> bool:
         return False
     # Collapse runs of blank lines created by deletion.
     new_fm_body = re.sub(r"\n{3,}", "\n\n", new_fm_body).strip("\n")
-    new_text = f"---\n{new_fm_body}\n---{text[fm.end():]}"
-    path.write_text(new_text, encoding="utf-8")
+    new_text = f"---\n{new_fm_body}\n---{text[fm.end() :]}"
+    atomic_write(path, new_text.encode(), text.encode())
     return True
 
 
@@ -78,14 +78,36 @@ def move_note(path: Path, target_dir: Path) -> Path:
     while dest.exists():
         dest = target_dir / f"{path.stem} ({n}){path.suffix}"
         n += 1
-    shutil.move(str(path), str(dest))
+    before = read_current(path)
+    if before is None:
+        raise Conflict
+    body = before.decode()
+    for name in set(re.findall(r"!\[\[attachments/([^/\]\r\n]+)\]\]", body)):
+        src = path.parent / "attachments" / name
+        if src.parent.is_symlink():
+            raise Conflict
+        data = read_current(src)
+        if data is None:
+            raise Conflict
+        target = target_dir / "attachments" / name
+        if target.parent.is_symlink():
+            raise Conflict
+        current = read_current(target)
+        if current is None:
+            atomic_write(target, data, None)
+        elif current != data:
+            raise Conflict
+    atomic_write(dest, before, None)
+    if read_current(path) != before:
+        raise Conflict
+    path.unlink()
     return dest
 
 
 def preview(path: Path, max_lines: int = 6) -> str:
     text = _read(path)
     fm = FRONTMATTER_RE.match(text)
-    body = text[fm.end():] if fm else text
+    body = text[fm.end() :] if fm else text
     body = body.strip()
     lines = [ln for ln in body.splitlines() if ln.strip()]
     return "\n".join(lines[:max_lines])

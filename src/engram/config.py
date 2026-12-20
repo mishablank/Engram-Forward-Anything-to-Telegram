@@ -41,6 +41,8 @@ class Config:
     allowed_user_ids: set[int]
     base_dir: Path
     categories: tuple[str, ...] = field(default=DEFAULT_CATEGORIES)
+    folder_first: bool = False
+    private_folders: tuple[str, ...] = ()
 
 
 def load_config() -> Config:
@@ -49,9 +51,7 @@ def load_config() -> Config:
     api_key = os.environ["ANTHROPIC_API_KEY"]
     openai_key = os.environ.get("OPENAI_API_KEY") or None
     allowed = {
-        int(x.strip())
-        for x in os.environ.get("ALLOWED_USER_IDS", "").split(",")
-        if x.strip()
+        int(x.strip()) for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()
     }
     if not allowed:
         raise RuntimeError("ALLOWED_USER_IDS must contain at least one user id")
@@ -70,4 +70,8 @@ def load_config() -> Config:
         allowed_user_ids=allowed,
         base_dir=base_dir,
         categories=categories,
+        folder_first=os.getenv("FOLDER_FIRST", "").lower() in ("true", "1", "yes"),
+        private_folders=tuple(
+            p.strip() for p in os.getenv("PRIVATE_FOLDERS", "").split(",") if p.strip()
+        ),
     )

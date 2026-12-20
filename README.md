@@ -19,34 +19,26 @@ Built as a personal second-brain pipeline; published in case it's useful to anyo
 
 - **Capture anything** — text, URLs, photos, voice notes, PDFs, Word docs (`.docx`/`.doc`), plain-text/code files, forwarded posts, YouTube links. Media groups (multi-photo posts) are debounced and stitched into a single note.
 - **Read the contents, not just the message** — Claude vision OCR for photos, OpenAI Whisper for voice, PyPDF/python-docx for documents, YouTube Transcript API for videos, plain HTTP fetcher for web pages.
-- **AI routing** — Claude (Sonnet) picks a folder, writes a title, summarises the body, generates tags, and proposes up to 5 related notes from your existing vault. Falls back to an "Other" bucket and an inbox queue when confidence is low.
-- **Merge-and-rewrite dedupe** — incoming notes that match by URL, title, or semantic similarity (cosine on OpenAI embeddings) are **merged into the canonical note**: Claude rewrites the page to integrate the new source, collapse redundancy, and reconcile contradictions inline (instead of stacking dated append blocks). The vault is git-snapshotted before every rewrite; if a rewrite would drop the frontmatter or an attachment it safely falls back to a plain append, so a capture is never lost.
+- **Automatic filing** – Forward an item in a private chat. High-confidence captures go straight to the chosen category. Ambiguous captures go to review. Set `FOLDER_FIRST=true` to choose every folder manually.
+- **Reversible deduplication** – Replayed Telegram updates are ignored. A matching source URL can trigger a merge. In automatic mode, similar titles and semantic matches are suggestions for review. The journal retains the original source, the previous note and its replacement.
 - **Entity (wiki) pages** — every capture also grows typed backbone pages under `People/`, `Concepts/`, and `Projects/`. Each entity page accumulates one grounded observation per source note plus `[[backlinks]]`, turning the chronological capture stream into a navigable wiki.
 - **Vault-grounded Q&A** — `/ask` runs a hybrid keyword + embedding retrieval over your notes and answers with Claude, with multi-turn follow-ups via Telegram reply threads.
 - **Retroactive rebuild** — `/rebuild` git-snapshots the vault, merges existing duplicate notes, and rebuilds all entity pages from scratch. One command turns an existing note pile into the wiki.
-- **Manual override** — every capture shows an inline-keyboard folder picker; misroutes are one tap away. `/redo`, `/edit`, `/undo`, and `/relink` cover the rest.
-- **Single-tenant by design** — an `ALLOWED_USER_IDS` allowlist gates every handler. Nobody else who finds your bot can use it.
+- **Capture controls** – Use Open for an Obsidian URI, Move to refile a newly created note, or Undo to reverse a capture. Retry is available for failed processing or enrichment.
+- **Private chats** – Only people on the allowlist can use the bot. They share one vault.
 
 ## How it works
 
 ```
-Telegram message
-     │
-     ├─ photo?       → Claude vision OCR
-     ├─ voice/audio? → OpenAI Whisper
-     ├─ PDF / DOCX / DOC / text? → text extraction
-     └─ URLs?        → page fetch · YouTube transcript
-     ↓
-Claude enrichment: title · summary · tags · folder · related notes · confidence
-     ↓
-Dedupe check (URL → title → semantic)
-     ├─ match    → git snapshot → Claude merge-rewrites the canonical note
-     └─ no match → create new note
-     ↓
-Entity pass: extract people/concepts/projects → grow typed wiki pages
-     ↓
-<vault>/<Category>/<Title>.md   with YAML frontmatter + [[backlinks]] + attachments/
-<vault>/{People,Concepts,Projects}/<Entity>.md   accumulating observations + backlinks
+Private Telegram message
+    ↓
+SQLite journal → receipt
+    ↓
+Three workers → download once, extract, enrich and check for duplicates
+    ↓
+One vault writer → record original and proposed bytes, publish atomically
+    ↓
+Saved confirmation → background entity pages and batched embedding updates
 ```
 
 ## Requirements
@@ -87,7 +79,7 @@ Click the **Deploy on Railway** button above. Railway will build the project, pr
 
 The catch: your Obsidian vault is *local*, but Railway runs in the cloud. Two ways to make this work:
 
-1. **Recommended** — attach a Railway volume mounted at e.g. `/data`, set `BASE_DIR=/data`, and use [Obsidian Sync](https://obsidian.md/sync), Syncthing, or rclone to mirror that volume into your local Obsidian vault. The bot writes to the cloud copy; your desktop reads it via sync.
+1. Attach a Railway volume mounted at e.g. `/data`, set `BASE_DIR=/data/vault` and `ENGRAM_STATE_DIR=/data/state`, and use [Obsidian Sync](https://obsidian.md/sync), Syncthing, or rclone to mirror only the vault directory into your local Obsidian vault. The bot writes to the cloud copy; your desktop reads it via sync.
 2. **Quick test** — point `BASE_DIR` at the container filesystem and treat it as ephemeral. Notes survive restarts but vanish if Railway redeploys without a volume. Fine for kicking the tyres, not for real use.
 
 If you don't want any of that, just run it on your laptop or a home server. See "Running it as a daemon" below.
@@ -104,7 +96,10 @@ All config is via environment variables (loaded from `.env` if present). See [.e
 | `BASE_DIR` | yes | Absolute path to your Obsidian vault root |
 | `OPENAI_API_KEY` | no | Enables Whisper voice transcription, semantic dedupe, `/relink`, and semantic ranking inside `/search` and `/ask` |
 | `CATEGORIES` | no | Comma-separated folder names. Default: `AI,Crypto,Startups/YC,Personal,Health,Reading,Other` |
-| `LOG_FILE` | no | Defaults to `~/.engram.log` (rotated, 5 MB × 3 backups) |
+| `LOG_FILE` | no | Defaults to `~/.engram.log` with owner-only permissions and rotation |
+| `ENGRAM_STATE_DIR` | no | Dedicated, persistent directory outside the vault. Defaults to `~/.engram` |
+| `FOLDER_FIRST` | no | Set to `true` to wait for a folder choice before extracting content |
+| `PRIVATE_FOLDERS` | no | Comma-separated directories excluded from vault context, search and embeddings |
 
 ## Commands
 
@@ -119,21 +114,18 @@ All config is via environment variables (loaded from `.env` if present). See [.e
 | `/rebuild` | Git-snapshot the vault, merge existing duplicate notes, and rebuild all `People`/`Concepts`/`Projects` entity pages from scratch. Destructive but reversible (see below) |
 | `/redo` | Reply with `/redo` to regenerate a capture using the higher-quality Opus model |
 | `/edit <text>` | Replace the source of the last capture and re-enrich |
-| `/undo` | Delete the last capture in this chat |
-| `/refresh` | Rescan the vault index (also runs automatically every 10 minutes) |
+| `/undo` | Reverse the last unchanged capture in this chat. Restore a merged or edited note, or remove a new one |
+| `/refresh` | Reconcile external edits immediately. Background reconciliation runs every ten minutes |
 
-### Rolling back a merge or rebuild
+### Recovery and upgrades
 
-Every merge and every `/rebuild` commits the vault to a git repo (auto-initialised at `BASE_DIR` on first use) **before** writing. To undo the most recent rewrite:
+Run one bot process per state directory. Stop the old process before upgrading. Back up the existing state and vault, including any pending files. The bot imports legacy folder choices from `pending.json` when it can determine the owner. If several users share a vault, old records without a sender remain on disk for manual recovery.
 
-```bash
-git -C "$BASE_DIR" log --oneline      # find the engram: pre-* commit
-git -C "$BASE_DIR" reset --hard HEAD~ # discard the last rewrite
-```
+The receipt confirms that the Telegram message and file identifiers have been journaled. A media download can still be pending. After restart, the bot resumes unfinished jobs and retries notifications separately. Telegram may deliver a duplicate receipt if the process stops between sending it and recording the reply ID. The final confirmation covers the note and attachments. Background wiki work is best effort.
 
-> **iCloud note:** if your vault lives in an iCloud-synced folder, the `.git` directory is synced too. This works fine but can cause occasional sync churn; that is the documented trade-off for in-vault rollback.
+Use Undo for an individual capture. If the file changed afterwards, Engram refuses to overwrite the later version. An edit retains the filename so existing links keep working. Moving a note copies any local attachment it needs and leaves shared originals intact. Undo does not remove attachments or reverse wiki edits.
 
-The plain message path: send a message → tap a folder button → done. Send a photo without a caption and the bot OCRs it first so it can route by content.
+Only an explicit `/rebuild` takes vault-wide Git snapshots. It stops if the pre-rebuild version cannot be verified. Use the reported revision to inspect or restore specific files. Review the diff first.
 
 ## What a note looks like
 
@@ -183,15 +175,17 @@ The test suite covers the bot handlers, vault indexing, embeddings, dedupe, link
 - **Local-model support** — swap Claude / OpenAI for Ollama or llama.cpp so the bot can run end-to-end without paid API keys. Embeddings first (cheapest win), then enrichment. Tracked in [#1](https://github.com/mishablank/Engram/issues/1) — help welcome.
 - **Scheduled maintenance** — a nightly pass that re-synthesises entity leads, reconciles contradictions across notes, and DMs a digest of what changed in the vault overnight.
 
-## Security model
+## Privacy and storage
 
-This bot is **single-tenant on purpose**. It does exactly one thing to keep you safe:
+The bot accepts allowlisted users in private chats only. Everyone on the allowlist has access to the same vault. Lock down old logs and replace the token through BotFather if an earlier release logged it. The updated logger suppresses HTTP request details and excludes exception messages and raw model output.
 
-- Every handler checks `update.effective_user.id` against `ALLOWED_USER_IDS` before doing anything. Unauthorised users get a flat `"Unauthorized."` reply.
+The SQLite journal, backups and staged files contain sensitive plaintext. Keep the state directory on a private, encrypted, persistent filesystem outside the synced vault. The bot retains source text and operation history for recovery, including after undo. Completed jobs discard their Telegram JSON but keep replay identifiers. The new embedding cache is also kept in this directory. Its first refresh can re-embed eligible notes.
 
-That's it. There is no per-user vault, no row-level auth, no rate limiting. Don't share your bot token. Don't add other users to `ALLOWED_USER_IDS` unless you want them writing into the same vault you do.
+Automatic routing sends new material to configured providers before it knows the destination folder. To skip external processing for a particular capture, enable `FOLDER_FIRST` and choose a folder listed in `PRIVATE_FOLDERS` before processing. Moving an already processed note cannot undo previous disclosure. Telegram still receives the original. Keep encrypted backups of both the vault and the state directory.
 
-`.env` is gitignored. Treat your `TELEGRAM_BOT_TOKEN` and `ANTHROPIC_API_KEY` like passwords — if either leaks, rotate immediately (BotFather → `/revoke`, Anthropic console → revoke key).
+## Offline benchmarks
+
+Run `PYTHONPATH=src .venv/bin/python -B benchmarks/capture.py` from the checkout with development dependencies installed. The harness uses temporary vaults, simulated Telegram and provider calls, and local SQLite. It checks 100 captures in five bursts, a ten-note index burst over 1,000 notes, a six-photo album and an update in a 5,000-note vault. Point `PYTHONPATH` at the baseline checkout's `src` directory to compare revisions with the same harness.
 
 ## License
 

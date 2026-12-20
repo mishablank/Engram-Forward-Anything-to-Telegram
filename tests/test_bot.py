@@ -20,6 +20,7 @@ def _make_state(tmp_path: Path, monkeypatch) -> bot_module.BotState:
         allowed_user_ids={42},
         base_dir=tmp_path,
         categories=DEFAULT_CATEGORIES,
+        folder_first=True,
     )
     state = bot_module.BotState(cfg)
     state._vault_index = VaultIndex()
@@ -46,7 +47,7 @@ def _fake_message(text="", photo=None, caption=None, media_group_id=None):
 
 
 def _fake_update(message, user_id=42, chat_id=999):
-    chat = SimpleNamespace(id=chat_id, send_message=AsyncMock())
+    chat = SimpleNamespace(type="private", id=chat_id, send_message=AsyncMock())
     user = SimpleNamespace(id=user_id)
     return SimpleNamespace(
         effective_user=user,
@@ -64,7 +65,7 @@ def _fake_callback_update(data: str, user_id=42, chat_id=999):
     )
     return SimpleNamespace(
         effective_user=SimpleNamespace(id=user_id),
-        effective_chat=SimpleNamespace(id=chat_id),
+        effective_chat=SimpleNamespace(type="private", id=chat_id),
         effective_message=None,
         callback_query=query,
     )
@@ -141,16 +142,15 @@ async def test_callback_preserves_llm_enrichment(tmp_path, monkeypatch):
         folder="AI",
     )
     captured: dict = {}
-    real_write = bot_module.write_note
+    real_write = bot_module.build_content
 
-    def spy(msg, vault_dir, *, related, tags):
+    def spy(msg, related, tags):
         captured["msg"] = msg
         captured["tags"] = tags
         captured["related"] = related
-        captured["vault_dir"] = vault_dir
-        return real_write(msg, vault_dir, related=related, tags=tags)
+        return real_write(msg, related=related, tags=tags)
 
-    monkeypatch.setattr(bot_module, "write_note", spy)
+    monkeypatch.setattr(bot_module, "build_content", spy)
 
     msg = _fake_message(text="https://example.com/x")
     update = _fake_update(msg)
@@ -166,7 +166,7 @@ async def test_callback_preserves_llm_enrichment(tmp_path, monkeypatch):
     assert captured["tags"] == ["a", "b"]
     assert captured["msg"].title == "Real Title"
     assert "real summary body" in captured["msg"].text
-    assert captured["vault_dir"].name == "Personal"
+    assert state._last_capture[999].parent.name == "Personal"
 
 
 async def test_album_shows_single_keyboard(tmp_path, monkeypatch):
@@ -202,7 +202,7 @@ async def test_voice_shows_keyboard_after_transcription(tmp_path, monkeypatch):
     msg.voice = SimpleNamespace()
     update = _fake_update(msg)
 
-    await bot_module._handle_voice(state, update, msg)
+    await bot_module._handle_file(state, update, msg)
 
     assert len(state._pending) == 1
     pending = next(iter(state._pending.values()))
@@ -217,7 +217,7 @@ async def test_expired_token_returns_friendly_error(tmp_path, monkeypatch):
     state = _make_state(tmp_path, monkeypatch)
     _patch_enrich(monkeypatch)
     write_spy = MagicMock()
-    monkeypatch.setattr(bot_module, "write_note", write_spy)
+    monkeypatch.setattr(bot_module, "build_content", write_spy)
 
     cb_update = _fake_callback_update("f|nonexistent|0")
     on_folder_choice = bot_module.make_handlers(state)[4]
@@ -329,7 +329,7 @@ async def test_review_mark_clears_pending_and_advances(tmp_path, monkeypatch):
     cb_update = _fake_callback_update(f"r|{token}|mark")
     cb_update = SimpleNamespace(
         effective_user=cb_update.effective_user,
-        effective_chat=SimpleNamespace(id=999, send_message=AsyncMock()),
+        effective_chat=SimpleNamespace(type="private", id=999, send_message=AsyncMock()),
         effective_message=None,
         callback_query=cb_update.callback_query,
     )
@@ -360,7 +360,7 @@ async def test_review_move_relocates_note(tmp_path, monkeypatch):
     cb_update = _fake_callback_update(f"r|{token}|mv|{ai_idx}")
     cb_update = SimpleNamespace(
         effective_user=cb_update.effective_user,
-        effective_chat=SimpleNamespace(id=999, send_message=AsyncMock()),
+        effective_chat=SimpleNamespace(type="private", id=999, send_message=AsyncMock()),
         effective_message=None,
         callback_query=cb_update.callback_query,
     )

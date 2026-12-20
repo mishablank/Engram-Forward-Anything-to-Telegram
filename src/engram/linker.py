@@ -11,7 +11,7 @@ from anthropic import Anthropic
 
 from .config import DEFAULT_CATEGORIES, DEFAULT_CATEGORY, REDO_MODEL, SUMMARY_MODEL
 from .embeddings import SemanticIndex, hybrid_search
-from .vault import SearchHit, VaultIndex, load_note_body, search_vault
+from .vault import SearchHit, VaultIndex, load_note_body
 
 log = logging.getLogger(__name__)
 
@@ -19,11 +19,18 @@ MAX_RELATED = 5
 MAX_TAGS = 5
 RETRY_DELAY_SECONDS = 1.0
 SOURCE_TYPES: tuple[str, ...] = (
-    "tweet", "article", "youtube", "paper", "image", "video", "podcast", "other"
+    "tweet",
+    "article",
+    "youtube",
+    "paper",
+    "image",
+    "video",
+    "podcast",
+    "other",
 )
 DEFAULT_SOURCE_TYPE = "other"
 CONFIDENCE_LEVELS: tuple[str, ...] = ("high", "medium", "low")
-DEFAULT_CONFIDENCE = "high"
+DEFAULT_CONFIDENCE = "low"
 
 CATEGORY_GUIDANCE = {
     "AI": "LLMs, agents, prompting, ML/AI tooling, AI products, AI safety, AI startups",
@@ -78,6 +85,7 @@ class Enrichment:
     folder: str = DEFAULT_CATEGORY
     source_type: str = DEFAULT_SOURCE_TYPE
     confidence: str = DEFAULT_CONFIDENCE
+    failed: bool = False
 
 
 def _build_index_block(index: VaultIndex) -> str:
@@ -98,11 +106,13 @@ def _parse_response(
         data = json.loads(match.group(0))
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
     title = data.get("title", "").strip() if isinstance(data.get("title"), str) else ""
     summary = data.get("summary", "").strip() if isinstance(data.get("summary"), str) else ""
-    related = [
-        r for r in data.get("related", []) if isinstance(r, str) and r in valid_titles
-    ][:MAX_RELATED]
+    related = [r for r in data.get("related", []) if isinstance(r, str) and r in valid_titles][
+        :MAX_RELATED
+    ]
     tags: list[str] = []
     for t in data.get("tags", []):
         if not isinstance(t, str):
@@ -111,7 +121,9 @@ def _parse_response(
         if t and t not in tags:
             tags.append(t)
     folder_raw = data.get("folder", "")
-    folder = folder_raw if isinstance(folder_raw, str) and folder_raw in categories else DEFAULT_CATEGORY
+    folder = (
+        folder_raw if isinstance(folder_raw, str) and folder_raw in categories else DEFAULT_CATEGORY
+    )
     src_raw = data.get("source_type", "")
     src = src_raw if isinstance(src_raw, str) and src_raw in SOURCE_TYPES else DEFAULT_SOURCE_TYPE
     conf_raw = data.get("confidence", "")
@@ -120,6 +132,8 @@ def _parse_response(
         if isinstance(conf_raw, str) and conf_raw.strip().lower() in CONFIDENCE_LEVELS
         else DEFAULT_CONFIDENCE
     )
+    if folder_raw not in categories or not title or not summary:
+        conf = "low"
     if not title and not summary:
         return None
     return Enrichment(
@@ -137,8 +151,13 @@ def _fallback(raw: str) -> Enrichment:
     stripped = raw.strip()
     if not stripped:
         return Enrichment(
-            title="Untitled note", summary="", related=[], tags=[],
-            folder=DEFAULT_CATEGORY, source_type=DEFAULT_SOURCE_TYPE,
+            title="Untitled note",
+            summary="",
+            related=[],
+            tags=[],
+            folder=DEFAULT_CATEGORY,
+            source_type=DEFAULT_SOURCE_TYPE,
+            failed=True,
         )
     first = stripped.splitlines()[0]
     if re.match(r"^https?://\S+$", first.strip()):
@@ -146,8 +165,13 @@ def _fallback(raw: str) -> Enrichment:
     else:
         title = first[:80]
     return Enrichment(
-        title=title, summary=stripped, related=[], tags=[],
-        folder=DEFAULT_CATEGORY, source_type=DEFAULT_SOURCE_TYPE,
+        title=title,
+        summary=stripped,
+        related=[],
+        tags=[],
+        folder=DEFAULT_CATEGORY,
+        source_type=DEFAULT_SOURCE_TYPE,
+        failed=True,
     )
 
 
@@ -172,8 +196,12 @@ def enrich_note(
 ) -> Enrichment:
     if not raw_body.strip():
         return Enrichment(
-            title="Untitled note", summary="", related=[], tags=[],
-            folder=DEFAULT_CATEGORY, source_type=DEFAULT_SOURCE_TYPE,
+            title="Untitled note",
+            summary="",
+            related=[],
+            tags=[],
+            folder=DEFAULT_CATEGORY,
+            source_type=DEFAULT_SOURCE_TYPE,
         )
     fetched = fetched or {}
     model = REDO_MODEL if redo else SUMMARY_MODEL
@@ -200,10 +228,10 @@ def enrich_note(
             text = "".join(
                 block.text for block in resp.content if getattr(block, "type", None) == "text"
             )
-            log.info("Claude (%s) raw response (%d chars): %s", model, len(text), text[:500])
+            log.info("Enrichment returned %d characters", len(text))
             parsed = _parse_response(text, set(index.titles), categories)
             if parsed is None:
-                log.warning("Could not parse Claude response, using fallback. Full text: %s", text)
+                log.warning("Could not parse enrichment, using fallback")
                 return _fallback(raw_body)
             return parsed
         except Exception as e:
@@ -211,7 +239,7 @@ def enrich_note(
                 log.warning("Claude enrichment failed (attempt 1/2): %s; retrying", e)
                 time.sleep(RETRY_DELAY_SECONDS)
                 continue
-            log.exception("Claude enrichment failed after retry: %s", e)
+            log.exception("Claude enrichment failed after retry")
             return _fallback(raw_body)
     return _fallback(raw_body)
 
@@ -277,7 +305,7 @@ def answer_from_vault(
         text = "".join(
             block.text for block in resp.content if getattr(block, "type", None) == "text"
         ).strip()
-    except Exception as e:
+    except Exception:
         log.exception("Claude /ask failed")
-        text = f"Error querying Claude: {e}"
+        text = "Error querying Claude. Please retry."
     return AskResult(answer=text, sources=hits)

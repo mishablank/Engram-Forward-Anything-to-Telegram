@@ -40,6 +40,7 @@ def _make_state(tmp_path: Path, monkeypatch, *, state_dir: Path | None = None) -
         allowed_user_ids={42},
         base_dir=tmp_path,
         categories=DEFAULT_CATEGORIES,
+        folder_first=True,
     )
     state = bot_module.BotState(cfg, state_dir=state_dir)
     state._vault_index = VaultIndex()
@@ -115,7 +116,7 @@ def test_load_malformed_json_returns_empty(tmp_path):
     assert pending_store.load(path, _stub_bot(), _PendingCapture) == {}
 
 
-def test_state_persist_writes_file(tmp_path, monkeypatch):
+def test_state_persist_writes_sqlite(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state = _make_state(tmp_path / "vault", monkeypatch, state_dir=state_dir)
     state._pending["t1"] = _PendingCapture(
@@ -127,9 +128,10 @@ def test_state_persist_writes_file(tmp_path, monkeypatch):
     )
     state.persist_pending()
 
-    assert (state_dir / "pending.json").exists()
-    restored = pending_store.load(state_dir / "pending.json", _stub_bot(), _PendingCapture)
-    assert set(restored) == {"t1"}
+    assert (state_dir/"captures.sqlite3").exists()
+    fresh=_make_state(tmp_path/"vault",monkeypatch,state_dir=state_dir)
+    assert fresh.load_pending(_stub_bot()) == 1
+    assert set(fresh._pending) == {"t1"}
 
 
 def test_state_persist_noop_without_state_dir(tmp_path, monkeypatch):
@@ -161,7 +163,7 @@ def test_stash_pending_files_moves_into_state_dir(tmp_path, monkeypatch):
     assert not (state_dir / "pending_files" / "tokX").exists()
 
 
-def test_cleanup_pending_persists_and_clears_files(tmp_path, monkeypatch):
+def test_stale_pending_survives_until_commit(tmp_path, monkeypatch):
     state_dir = tmp_path / "state"
     state = _make_state(tmp_path / "vault", monkeypatch, state_dir=state_dir)
     # Stash a file under a stale token, then mark it ancient.
@@ -176,11 +178,9 @@ def test_cleanup_pending_persists_and_clears_files(tmp_path, monkeypatch):
         forward_info=None,
     )
     state.persist_pending()
-    assert (state_dir / "pending.json").exists()
-
-    state._cleanup_pending()
-
-    assert "oldtok" not in state._pending
+    fresh = _make_state(tmp_path/"vault",monkeypatch,state_dir=state_dir)
+    fresh.load_pending(_stub_bot())
+    assert fresh._pending["oldtok"].pending_files[0].read_bytes()==b"x"
+    fresh.complete_pending("oldtok")
     assert not (state_dir / "pending_files" / "oldtok").exists()
-    restored = pending_store.load(state_dir / "pending.json", _stub_bot(), _PendingCapture)
-    assert restored == {}
+    assert fresh.load_pending(_stub_bot()) == 0

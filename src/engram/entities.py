@@ -11,6 +11,7 @@ from pathlib import Path
 from anthropic import Anthropic
 
 from .config import ENTITY_MODEL, ENTITY_TYPE_FOLDERS
+from .journal import atomic_write, read_current
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ _EXTRACT_SYSTEM = (
     "Rules: include at most 6 entities. Only entities that are genuinely central to "
     "the note. Skip generic words, the author's own filler, and anything you would not "
     "want a dedicated wiki page for. Use the most common canonical name (e.g. 'Andrej "
-    'Karpathy\', not \'Karpathy\' or \'@karpathy\'). Return [] if nothing qualifies.'
+    "Karpathy', not 'Karpathy' or '@karpathy'). Return [] if nothing qualifies."
 )
 
 _SYNTH_SYSTEM = (
@@ -102,9 +103,7 @@ def extract_entities(client: Anthropic, title: str, body: str) -> list[Entity]:
             system=[{"type": "text", "text": _EXTRACT_SYSTEM}],
             messages=[{"role": "user", "content": user_msg}],
         )
-        text = "".join(
-            b.text for b in resp.content if getattr(b, "type", None) == "text"
-        )
+        text = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
     except Exception:
         log.exception("Entity extraction failed for %s", title)
         return []
@@ -122,15 +121,22 @@ def _build_page(
     lead: str = "",
     created: str | None = None,
 ) -> str:
-    now = datetime.now().isoformat(timespec="seconds")
-    lines = ["---", f"entity-type: {etype}", f"created: {created or now}", f"updated: {now}", "---", ""]
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    lines = [
+        "---",
+        f"entity-type: {etype}",
+        f"created: {created or now}",
+        f"updated: {now}",
+        "---",
+        "",
+    ]
     lines.append(f"# {name}")
     lines.append("")
     if lead:
         lines.append(lead.strip())
         lines.append("")
     lines.append("## Observations")
-    seen_src: "OrderedDict[str, None]" = OrderedDict()
+    seen_src: OrderedDict[str, None] = OrderedDict()
     for obs, src in observations:
         suffix = f" ([[{src}]])" if src else ""
         lines.append(f"- {obs}{suffix}")
@@ -170,22 +176,24 @@ def upsert_entity_page(base_dir: Path, entity: Entity, source_title: str) -> Pat
     path = entity_path(base_dir, entity)
     path.parent.mkdir(parents=True, exist_ok=True)
     new_obs = (entity.observation, source_title)
-    if path.exists():
-        existing = path.read_text(encoding="utf-8")
+    before = read_current(path)
+    if before is not None:
+        existing = before.decode()
+        if _read_field(existing, "entity-type") != entity.type:
+            raise ValueError("Unmanaged entity page")
         obs = _read_observations(existing)
         if new_obs not in obs and entity.observation:
             obs.append(new_obs)
         created = _read_field(existing, "created")
         lead = _extract_lead(existing)
-        path.write_text(
-            _build_page(entity.name, entity.type, obs, lead=lead, created=created),
-            encoding="utf-8",
+        atomic_write(
+            path,
+            _build_page(entity.name, entity.type, obs, lead=lead, created=created).encode(),
+            before,
         )
     else:
         obs = [new_obs] if entity.observation else []
-        path.write_text(
-            _build_page(entity.name, entity.type, obs), encoding="utf-8"
-        )
+        atomic_write(path, _build_page(entity.name, entity.type, obs).encode(), None)
     return path
 
 
@@ -216,9 +224,7 @@ def _synthesize_lead(client: Anthropic, name: str, observations: list[str]) -> s
             system=[{"type": "text", "text": _SYNTH_SYSTEM}],
             messages=[{"role": "user", "content": f"ENTITY: {name}\n\nOBSERVATIONS:\n{joined}"}],
         )
-        return "".join(
-            b.text for b in resp.content if getattr(b, "type", None) == "text"
-        ).strip()
+        return "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
     except Exception:
         log.exception("Lead synthesis failed for %s", name)
         return ""
@@ -234,7 +240,7 @@ def rebuild_entity_pages(
     `notes` is a list of (title, body). Returns the number of entity pages written.
     """
     # group_key -> (display_name, type, [(observation, source_title)])
-    groups: "OrderedDict[tuple[str, str], tuple[str, str, list[tuple[str, str]]]]" = OrderedDict()
+    groups: OrderedDict[tuple[str, str], tuple[str, str, list[tuple[str, str]]]] = OrderedDict()
     for title, body in notes:
         for ent in extract_entities(client, title, body):
             key = (ent.type, _normalize(ent.name))
@@ -255,8 +261,6 @@ def rebuild_entity_pages(
         lead = _synthesize_lead(client, name, [o for o, _ in obs])
         path = base_dir / ENTITY_TYPE_FOLDERS[etype] / f"{_safe_name(name)}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            _build_page(name, etype, obs, lead=lead), encoding="utf-8"
-        )
+        path.write_text(_build_page(name, etype, obs, lead=lead), encoding="utf-8")
         count += 1
     return count
