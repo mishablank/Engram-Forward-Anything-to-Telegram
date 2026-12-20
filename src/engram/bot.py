@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 import httpx
 from anthropic import Anthropic, AnthropicError, DefaultHttpxClient
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -1966,6 +1966,18 @@ async def _warm_enrichment(client: Anthropic) -> None:
         log.warning("Model warmup unavailable")
 
 
+async def _warm_delivery(app: Application) -> None:
+    # Wait for long polling to take the bootstrap connection before opening a
+    # second one for replies. This read does not consume or acknowledge updates.
+    while not app.running:
+        await asyncio.sleep(0.05)
+    try:
+        info = await app.bot.get_webhook_info(read_timeout=3)
+        log.info("Telegram ready, %d pending updates", info.pending_update_count)
+    except TelegramError:
+        log.warning("Telegram delivery warmup unavailable")
+
+
 def main() -> None:
     config = load_config()
     log_path = Path(os.environ.get("LOG_FILE", DEFAULT_LOG_PATH)).expanduser()
@@ -1986,6 +1998,7 @@ def main() -> None:
     async def start(app: Application) -> None:
         await start_workers(state, app.bot)
         state.workers.append(asyncio.create_task(_warm_enrichment(state.anthropic)))
+        state.workers.append(asyncio.create_task(_warm_delivery(app)))
         if state._semantic_index.enabled:
             state.index_ready.set()
 
@@ -2003,6 +2016,7 @@ def main() -> None:
         .update_queue(CaptureQueue(state))
         .post_init(start)
         .post_stop(stop)
+        .post_shutdown(stop)  # Also clean up if webhook removal exhausts its retries.
         .build()
     )
     state.load_pending(app.bot)

@@ -246,8 +246,9 @@ async def drain(state: bot.BotState) -> None:
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize("exhaust_retries", [False, True])
 async def test_polling_retries_startup_without_dropping_updates(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, exhaust_retries: bool
 ) -> None:
     state = make_state(tmp_path, monkeypatch)
     monkeypatch.setattr(bot, "load_config", lambda: state.config)
@@ -257,11 +258,14 @@ async def test_polling_retries_startup_without_dropping_updates(
     transports = set()
     polling = {}
     run = bot.Application.run_polling
+    stop = None
 
     def poll(app, **kwargs) -> None:
+        nonlocal stop
+        stop = app.stop_running
         polling.update(kwargs)
         loop = asyncio.get_event_loop()
-        loop.call_later(0.1, app.stop_running)
+        loop.call_later(3, app.stop_running)
         run(app, stop_signals=None, **kwargs)
 
     async def respond(
@@ -270,6 +274,8 @@ async def test_polling_retries_startup_without_dropping_updates(
         endpoint = url.rsplit("/", 1)[-1]
         transports.add(self)
         requests.append(endpoint)
+        if exhaust_retries and endpoint == "deleteWebhook":
+            raise TimedOut
         if endpoint in ("getMe", "deleteWebhook") and requests.count(endpoint) == 1:
             raise TimedOut
         if endpoint == "getMe":
@@ -281,6 +287,10 @@ async def test_polling_retries_startup_without_dropping_updates(
             }
         elif endpoint == "deleteWebhook":
             result = True
+        elif endpoint == "getWebhookInfo":
+            assert "getUpdates" in requests
+            asyncio.get_running_loop().call_soon(stop)
+            raise TimedOut
         else:
             assert endpoint == "getUpdates"
             if request_data.parameters.get("timeout"):
@@ -297,6 +307,16 @@ async def test_polling_retries_startup_without_dropping_updates(
 
     monkeypatch.setattr(bot.Application, "run_polling", poll)
     monkeypatch.setattr(bot.HTTPXRequest, "do_request", respond)
+    shutdown = AsyncMock(wraps=bot.stop_workers)
+    monkeypatch.setattr(bot, "stop_workers", shutdown)
+    if exhaust_retries:
+        with pytest.raises(TimedOut):
+            await asyncio.to_thread(start)
+        assert requests.count("deleteWebhook") == 1 + polling["bootstrap_retries"]
+        assert "getUpdates" not in requests and "getWebhookInfo" not in requests
+        shutdown.assert_awaited_once()
+        assert not shutdown.call_args.args[0].workers
+        return
     await asyncio.to_thread(start)
     assert requests[:5] == [
         "getMe",
@@ -309,6 +329,17 @@ async def test_polling_retries_startup_without_dropping_updates(
     assert polling["drop_pending_updates"] is False
     assert polling["timeout"] > 10
     assert len(transports) == 1
+    assert requests.count("getWebhookInfo") == 1
+
+
+async def test_warm_delivery_reads_backlog_without_consuming_it() -> None:
+    tg = client()
+    tg.get_webhook_info = AsyncMock(return_value=SimpleNamespace(pending_update_count=2))
+    tg.get_updates = AsyncMock()
+    await bot._warm_delivery(SimpleNamespace(bot=tg, running=True))
+    tg.get_webhook_info.assert_awaited_once_with(read_timeout=3)
+    tg.get_updates.assert_not_called()
+    tg.send_message.assert_not_called()
 
 
 async def test_startup_warmup_only_reads_model_metadata_and_tolerates_failure() -> None:
