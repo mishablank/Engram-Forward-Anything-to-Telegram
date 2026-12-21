@@ -198,3 +198,52 @@ async def test_provider_selection_respects_private_capture(tmp_path: Path, monke
     ai.chat.completions.create.assert_called_once()
     state.anthropic.messages.create.assert_not_called()
     assert "Orchid pilot costs four pounds" in path.read_text()
+
+
+@pytest.mark.parametrize("case", ["short", "truncated", "long", "large_vault"])
+async def test_photo_metadata_reuse_requires_full_context(
+    tmp_path: Path, monkeypatch, case: str
+) -> None:
+    from tests.test_capture_queue import make_state
+
+    state = make_state(tmp_path, monkeypatch)
+    state.config.capture_provider = "openai"
+    ai = MagicMock(spec=OpenAI)
+    state.capture_client = ai
+    text = "The Orchid pilot costs\nfour pounds."
+    brief = dict(metadata(), related=[1])
+    combined = reply(dict(brief, text=text))
+    responses = [combined]
+    state._vault_index.titles = ["Orchid launch"]
+    if case == "large_vault":
+        state._vault_index.titles += [f"Other {i}" for i in range(35)]
+        responses = [reply(text), reply(brief)]
+    elif case == "truncated":
+        responses = [reply({}, "length"), reply(text), reply(brief)]
+    elif case == "long":
+        text *= 12
+        responses = [
+            reply(dict(brief, text=text)),
+            reply(dict(brief, summary=["All project details."], tags=["orchid"], related=[])),
+        ]
+    create = ai.chat.completions.create
+    create.side_effect = [*responses, AssertionError("unexpected call")]
+    image = tmp_path / "test.jpg"
+    image.write_bytes(b"photo")
+
+    async def download(*args) -> Path:
+        return image
+
+    monkeypatch.setattr(bot, "_download_photo", download)
+    msg = SimpleNamespace(photo=True, text=None, caption=None)
+    path, _ = await bot._process_messages(
+        state, [msg], token="single", forward_info={"from": "test"}
+    )
+    assert state.journal.operation("single")["source"] == text
+    assert create.call_count == len(responses)
+    assert all(call.kwargs["store"] is False for call in create.call_args_list)
+    note = path.read_text()
+    if case == "long":
+        assert "All project details." in note
+    else:
+        assert text in note and "[[Orchid launch]]" in note and "#orchid" in note

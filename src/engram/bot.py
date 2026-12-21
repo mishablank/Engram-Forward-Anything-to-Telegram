@@ -52,7 +52,7 @@ from .entities import (
 from .fetcher import fetch_urls
 from .inbox import clear_pending, find_pending, move_note, preview
 from .journal import Conflict, Journal, atomic_write, read_current
-from .linker import Enrichment, answer_from_vault, enrich_note
+from .linker import Enrichment, answer_from_vault, enrich_note, photo_note
 from .note_writer import (
     EMBED_RE,
     CapturedMessage,
@@ -668,6 +668,7 @@ async def _process_messages(
     failed = False
     staged = []
     missing_ocr = 0
+    photo_metadata = None
     temporary = None
     if photos:
         if state._pending_files_dir:
@@ -675,6 +676,29 @@ async def _process_messages(
         else:
             temporary = tempfile.TemporaryDirectory()
             directory = Path(temporary.name)
+        if (
+            len(photos) == 1
+            and not (
+                private or raw_text.strip() or redo or replace_path or state.config.folder_first
+            )
+            and state.config.capture_provider == "openai"
+            and not (directory / f"photo-{photos[0][0]}.txt").exists()
+        ):
+            # Only combine when the entire title list fits the normal retrieval budget.
+            # Larger vaults need the transcript first to select the relevant titles.
+            photo_index = state.vault_index().context("")
+            if len(photo_index.titles) == len(state.vault_index().titles):
+                staged, _ = await _stage_photos(state, photos, directory, False)
+                async with state.media_slots:
+                    raw_text, photo_metadata = await asyncio.to_thread(
+                        photo_note,
+                        staged[0],
+                        photo_index,
+                        state.capture_client,
+                        state.config.categories,
+                    )
+                if raw_text:
+                    atomic_write(staged[0].with_suffix(".txt"), raw_text.encode(), None)
         if not raw_text.strip() or private:
             staged, recognized = await _stage_photos(state, photos, directory, not private)
             if not private:
@@ -716,6 +740,8 @@ async def _process_messages(
                     return early[1], early[2]
             fetched = await _fetch_sources(state, urls) if urls else {}
             index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
+            if brief and photo_metadata and index.titles == photo_index.titles:
+                return photo_metadata, await _duplicate(state, None, raw_text)
             request = asyncio.to_thread(
                 enrich_note,
                 raw_text,
