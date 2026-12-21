@@ -1029,3 +1029,63 @@ async def test_short_media_titles_only_use_grounded_relative_dates(
     assert (title in path.stem) is ok
     assert raw in path.read_text() and "#walking" in path.read_text()
     state.anthropic.messages.create.assert_called_once()
+
+
+async def test_short_media_keeps_original_when_metadata_validation_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    raw = "The ferry leaves the north pier at noon on Friday."
+    state.anthropic.messages.create.side_effect = [
+        model_reply("invalid"),
+        model_reply(
+            '{"title":"Friday ferry","folder":"Personal","tags":["ferry"],'
+            '"confidence":"high","summary":"- A ferry trip.\\n- No other context was given."}'
+        ),
+    ]
+    path, _ = await bot._process_messages(state, [], extra_text=raw)
+    saved = path.read_text()
+    assert raw in saved and "No other context" not in saved
+    assert "#ferry" in saved and "Friday ferry" in saved
+
+
+@pytest.mark.parametrize("readable", [0, 1, 2])
+async def test_report_photos_without_ocr_text_and_keep_all_files(
+    tmp_path: Path, monkeypatch, readable: int
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    tg = client()
+    monkeypatch.setattr(bot, "MEDIA_GROUP_DEBOUNCE", 0)
+
+    async def download(message, directory: Path, n: int) -> Path:
+        path = directory / f"test-{n}.jpg"
+        path.write_text(str(n))
+        return path
+
+    monkeypatch.setattr(bot, "_download_photo", download)
+    monkeypatch.setattr(
+        bot, "ocr_image", lambda p, c: "text" if int(p.read_text()) <= readable else None
+    )
+    monkeypatch.setattr(
+        bot,
+        "enrich_note",
+        lambda t, *a, **k: Enrichment("Title", t, [], [], "AI", confidence="high"),
+    )
+    for i in (1, 2):
+        raw = update(tg, i).to_dict()
+        del raw["message"]["text"]
+        raw["message"]["media_group_id"] = "screenshots"
+        raw["message"]["photo"] = [
+            {"file_id": str(i), "file_unique_id": str(i), "width": 20, "height": 20}
+        ]
+        await bot.CaptureQueue(state).put(Update.de_json(raw, tg))
+    await bot._run_job(state, tg, state.journal.claim())
+    await bot._run_job(state, tg, state.journal.claim())
+    result = tg.send_message.call_args.kwargs["text"]
+    assert ("without OCR text" in result) is (readable < 2)
+    note = next((tmp_path / "vault").rglob("*.md"))
+    assert note.relative_to(tmp_path / "vault").as_posix() in result
+    content = note.read_text()
+    assert ("review: pending" in content) is (readable < 2)
+    assert content.count("![[attachments/") == 2
+    assert len(list((tmp_path / "vault").rglob("*.jpg"))) == 2

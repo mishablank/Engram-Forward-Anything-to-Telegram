@@ -599,6 +599,7 @@ async def _process_messages(
     urls = list(dict.fromkeys(extract_urls(raw_text))) if messages or replace_path else []
     failed = False
     staged = []
+    missing_ocr = 0
     temporary = None
     if photos:
         if state._pending_files_dir:
@@ -608,6 +609,8 @@ async def _process_messages(
             directory = Path(temporary.name)
         if not raw_text.strip() or private:
             staged, recognized = await _stage_photos(state, photos, directory, not private)
+            if not private:
+                missing_ocr = sum(not image.with_suffix(".txt").exists() for image in staged)
             if recognized:
                 raw_text = recognized
 
@@ -676,12 +679,14 @@ async def _process_messages(
         if not review_pending:
             folder = enrichment.folder
         title = enrichment.title or None
-        body_text = enrichment.summary or raw_text
+        body_text = f"- {raw_text}" if brief and media else enrichment.summary or raw_text
         related, tags = list(enrichment.related), enrichment.tags
         source_type = "image" if photos and brief else enrichment.source_type
 
     if forced_folder is not None:
         folder = forced_folder
+    if missing_ocr:
+        review_pending = True
 
     if (
         not brief
@@ -772,6 +777,8 @@ async def _process_messages(
             temporary.cleanup()
         if state.workers and not failed and body_text.strip() and state.permitted(path):
             state.entities.put_nowait((path, token, body_text))
+        if missing_ocr:
+            operation += f" ({missing_ocr}/{len(staged)} without OCR text)"
         return path, dest.relative_to(state.config.base_dir).as_posix() + operation
 
 
@@ -1186,7 +1193,10 @@ async def _run_job(state: BotState, tg: Bot, job: sqlite3.Row) -> None:
     status = (
         "Saved for review · enrichment failed" if journal.operation(token)["fallback"] else "Saved"
     )
-    result = json.dumps({"text": f"{status} to {folder}/{path.name}"})
+    relative = path.relative_to(state.config.base_dir)
+    parent = relative.parent.as_posix()
+    detail = folder.removeprefix(parent) if folder.startswith(parent) else ""
+    result = json.dumps({"text": f"{status} to {relative.as_posix()}{detail}"})
     journal.schedule(token, "notify", result=result)
     state._drop_pending_files(token)
     state.ready.set()
