@@ -1,39 +1,36 @@
 from __future__ import annotations
 
-import atexit
 import logging
-from functools import cache
-from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 import httpx
-from openai import DefaultHttpxClient, OpenAI, OpenAIError
+from openai import OpenAI, OpenAIError
+
+from .openai_capture import openai_http
 
 log = logging.getLogger(__name__)
 
 MODEL = "whisper-1"
 
 
-@cache
-def _audio_http() -> httpx.Client:
-    client = DefaultHttpxClient(
-        limits=httpx.Limits(max_keepalive_connections=3, keepalive_expiry=60),
-        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
-    )
-    atexit.register(client.close)
-    return client
-
-
-def transcribe(audio_path: Path, api_key: str) -> str | None:
-    try:
-        client = OpenAI(api_key=api_key, http_client=_audio_http())
-        with audio_path.open("rb") as f:
-            resp = client.audio.transcriptions.create(model=MODEL, file=f)
-        text = (resp.text or "").strip()
-        if not text:
-            return None
-        log.info("Transcribed %s (%d chars)", audio_path.name, len(text))
-        return text
-    except (OpenAIError, httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
-        log.warning("Whisper transcription failed (%s)", type(exc).__name__)
-        return None
+def transcribe(
+    audio_path: Path,
+    api_key: str,
+    *,
+    duration: float | None = None,
+    client: OpenAI | None = None,
+) -> str | None:
+    models = ("gpt-4o-transcribe", MODEL) if duration and 0 < duration <= 60 else (MODEL,)
+    for model in models:
+        try:
+            if client is None:
+                client = OpenAI(api_key=api_key, http_client=openai_http())
+            with audio_path.open("rb") as f:
+                resp = client.audio.transcriptions.create(model=model, file=f)
+            text = (resp.text or "").strip()
+            if text:
+                log.info("Transcribed with %s (%d chars)", model, len(text))
+                return text
+        except (OpenAIError, httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+            log.warning("Transcription failed for %s (%s)", model, type(exc).__name__)
+    return None

@@ -102,6 +102,16 @@ class Journal:
     def operation(self, token: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM operations WHERE token=?", (token,)).fetchone()
 
+    def recent_original(self, source: str) -> sqlite3.Row | None:
+        return self.db.execute(
+            """SELECT path, after FROM operations
+               WHERE rowid > (SELECT max(rowid) - 64 FROM operations)
+                 AND status='saved' AND before IS NULL AND fallback=0
+                 AND length(after) <= 65536 AND source=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (source,),
+        ).fetchone()
+
     def latest(self) -> dict[int, Path]:
         rows = self.db.execute(
             "SELECT chat,path FROM operations WHERE status='saved' ORDER BY created"

@@ -1,8 +1,23 @@
 from __future__ import annotations
 
-from openai import OpenAI
+import atexit
+from functools import cache
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+
+import httpx
+from openai import DefaultHttpxClient, OpenAI
 
 from .config import OPENAI_CAPTURE_MODEL
+
+
+@cache
+def openai_http() -> httpx.Client:
+    client = DefaultHttpxClient(
+        limits=httpx.Limits(max_keepalive_connections=12, keepalive_expiry=90),
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+    )
+    atexit.register(client.close)
+    return client
 
 
 def complete(

@@ -91,10 +91,11 @@ All config is via environment variables (loaded from `.env` if present). See [.e
 | Variable | Required | Purpose |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | yes | Bot token from @BotFather |
-| `ANTHROPIC_API_KEY` | yes | Used for enrichment, vision OCR, `/ask` |
+| `ANTHROPIC_API_KEY` | yes | Default capture provider. Also handles merges, entity rebuilds and `/ask` |
 | `ALLOWED_USER_IDS` | yes | Comma-separated Telegram numeric IDs. Only these users can talk to the bot. Find yours via [@userinfobot](https://t.me/userinfobot). |
 | `BASE_DIR` | yes | Absolute path to your Obsidian vault root |
-| `OPENAI_API_KEY` | no | Enables Whisper voice transcription, semantic dedupe, `/relink`, and semantic ranking inside `/search` and `/ask` |
+| `OPENAI_API_KEY` | no | Enables audio transcription, semantic dedupe, `/relink`, and semantic ranking inside `/search` and `/ask` |
+| `CAPTURE_PROVIDER` | no | Defaults to `anthropic`. With `openai`, OpenAI receives capture text, fetched pages, images, selected vault titles and tags, and up to 1,500 characters from a candidate note for uncertain duplicate checks. Also covers new entity extraction and duplicate checks during `/rebuild`. Recordings up to 60 seconds use GPT-4o Transcribe with Whisper fallback. Longer recordings and those with unknown duration use Whisper. |
 | `CATEGORIES` | no | Comma-separated folder names. Default: `AI,Crypto,Startups/YC,Personal,Health,Reading,Other` |
 | `LOG_FILE` | no | Defaults to `~/.engram.log` with owner-only permissions and rotation |
 | `ENGRAM_STATE_DIR` | no | Dedicated, persistent directory outside the vault. Defaults to `~/.engram` |

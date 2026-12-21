@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 
 from anthropic import Anthropic
+from openai import OpenAI
 
 from .dedupe import find_semantic_duplicate
 from .embeddings import SemanticIndex
@@ -19,6 +20,8 @@ def merge_duplicate_notes(
     semantic_index: SemanticIndex | None,
     client: Anthropic,
     paths: list[Path],
+    *,
+    judge_client: Anthropic | OpenAI | None = None,
 ) -> int:
     """Collapse semantically-duplicate notes across the vault into canonical pages.
 
@@ -40,7 +43,7 @@ def merge_duplicate_notes(
             continue
         target = find_semantic_duplicate(
             semantic_index,
-            client,
+            judge_client or client,
             note.stem,
             body,
             skip_paths=deleted | {note},

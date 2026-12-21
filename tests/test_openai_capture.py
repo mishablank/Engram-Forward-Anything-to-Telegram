@@ -247,3 +247,176 @@ async def test_photo_metadata_reuse_requires_full_context(
         assert "All project details." in note
     else:
         assert text in note and "[[Orchid launch]]" in note and "#orchid" in note
+
+
+@pytest.mark.parametrize(
+    ("content", "reason", "expected"),
+    [
+        ('{"match":true}', "stop", True),
+        ('{"match":false}', "stop", False),
+        ('{"match":"yes"}', "stop", False),
+        ('{"match":1}', "stop", False),
+        ('{"match":true,"extra":1}', "stop", False),
+        ('{"match":true}', "length", False),
+        ("not json", "stop", False),
+    ],
+)
+def test_openai_judge_requires_a_complete_boolean_and_limits_context(
+    content: str, reason: str, expected: bool
+) -> None:
+    from engram.dedupe import _judge_match
+
+    ai = MagicMock(spec=OpenAI)
+    ai.chat.completions.create.return_value = reply(content, reason)
+    result = _judge_match(ai, "title", "n" * 1200 + "NEW_TAIL", "p" * 1500 + "OLD_TAIL")
+    assert result is expected
+    call = ai.chat.completions.create.call_args.kwargs
+    assert call["store"] is False and call["response_format"]["json_schema"]["strict"]
+    message = call["messages"][-1]["content"]
+    assert "p" * 1500 in message and "n" * 1200 in message
+    assert "NEW_TAIL" not in message and "OLD_TAIL" not in message
+
+
+async def test_openai_duplicate_check_protects_private_and_stale_candidates(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from engram.embeddings import NearestHit
+    from tests.test_capture_queue import make_state
+
+    state = make_state(tmp_path, monkeypatch)
+    ai = MagicMock(spec=OpenAI)
+    state.capture_client = ai
+    ai.chat.completions.create.return_value = reply({"match": True})
+    index = state._semantic_index
+    index.embedder = MagicMock()
+    index.ignore_dirs = ("Health",)
+    vault = state.config.base_dir
+    private = vault / "Health" / "Secret.md"
+    private.parent.mkdir(parents=True)
+    private.write_text("private medical note")
+    public = vault / "Public.md"
+    public.write_text("Orchid pilot cost four pounds.")
+    (vault / "shortcut").symlink_to(private.parent, target_is_directory=True)
+    hits = [NearestHit(p, 0.8) for p in (private, vault / "shortcut" / "Secret.md", public)]
+    monkeypatch.setattr(index, "nearest", lambda *args, **kwargs: hits)
+    result = await bot._duplicate(state, None, "The Orchid project needs four pounds.")
+    assert result == public
+    state.anthropic.messages.create.assert_not_called()
+    assert ai.chat.completions.create.call_count == 1
+    assert "private medical note" not in str(ai.chat.completions.create.call_args)
+    ai.chat.completions.create.side_effect = OSError("service failure")
+    assert await bot._duplicate(state, None, "New quote for Orchid.") is None
+
+
+@pytest.mark.parametrize("changed", ["intact", "edited", "undone", "private", "folder_first"])
+async def test_exact_repeats_are_local_suggestions_only(
+    tmp_path: Path, monkeypatch, changed: str
+) -> None:
+    from tests.test_capture_queue import make_state
+
+    state = make_state(tmp_path, monkeypatch)
+    state._semantic_index.embedder = MagicMock()
+    source = "The northbound ferry leaves at noon."
+    path = state.config.base_dir / "Personal" / "Ferry.md"
+    state.journal.save("old", 42, path, None, f"- {source}".encode(), source)
+    if changed == "edited":
+        path.write_text("a different journey")
+    if changed == "undone":
+        state.journal.undo(42, "old")
+    if changed == "private":
+        state.ignore_dirs = ("Personal",)
+    if changed == "folder_first":
+        state.config.folder_first = True
+    lookup = MagicMock(return_value=None)
+    monkeypatch.setattr(bot, "find_semantic_duplicate", lookup)
+    result = await bot._duplicate(state, None, source)
+    if changed == "intact":
+        assert result == path
+        lookup.assert_not_called()
+    else:
+        assert result is None
+        lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("duration", [None, 0, 61, 5])
+def test_short_audio_falls_back_with_full_original_file(
+    tmp_path: Path, duration: int | None
+) -> None:
+    from engram.whisper import transcribe
+
+    ai = MagicMock(spec=OpenAI)
+    path = tmp_path / "test.mp3"
+    path.write_bytes(b"recording")
+    calls = []
+
+    def transcribe_file(model, file):
+        calls.append((model, file.read()))
+        if model == "gpt-4o-transcribe":
+            return SimpleNamespace(text="")
+        return SimpleNamespace(text="Recovered")
+
+    ai.audio.transcriptions.create.side_effect = transcribe_file
+    assert transcribe(path, "test", duration=duration, client=ai) == "Recovered"
+    expected = [("whisper-1", b"recording")]
+    if duration == 5:
+        expected.insert(0, ("gpt-4o-transcribe", b"recording"))
+    assert calls == expected
+
+
+def test_rebuild_uses_capture_provider_only_for_the_judge(tmp_path: Path, monkeypatch) -> None:
+    from engram import retro
+    from engram.embeddings import NearestHit
+
+    first = tmp_path / "Budget.md"
+    second = tmp_path / "Orchid budget.md"
+    first.write_text("The Orchid pilot costs four pounds.")
+    second.write_text("Four pounds for the Orchid pilot.")
+    index = MagicMock(enabled=True)
+    index.nearest.return_value = [NearestHit(second, 0.8)]
+    judge = MagicMock(spec=OpenAI)
+    judge.chat.completions.create.return_value = reply({"match": True})
+    merge = MagicMock(return_value="")
+    monkeypatch.setattr(retro, "merge_note", merge)
+    writer = MagicMock()
+    assert retro.merge_duplicate_notes(tmp_path, index, writer, [first], judge_client=judge) == 0
+    judge.chat.completions.create.assert_called_once()
+    assert merge.call_args.args[0] is writer
+    assert first.exists() and second.exists()
+
+
+async def test_short_recording_reuses_capture_client_and_preserves_audio(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import timedelta
+
+    from tests.test_capture_queue import make_state
+
+    state = make_state(tmp_path, monkeypatch)
+    state.config.openai_api_key = "fake"
+    state.config.capture_provider = "openai"
+    state.capture_client = MagicMock(spec=OpenAI)
+    create = state.capture_client.audio.transcriptions.create
+    create.side_effect = [OSError("service unavailable"), SimpleNamespace(text="Orchid pilot")]
+    clip = tmp_path / "test.ogg"
+    clip.write_bytes(b"recording")
+
+    async def download(message) -> Path:
+        return clip
+
+    monkeypatch.setattr(bot, "_download_voice", download)
+    voice = SimpleNamespace(duration=timedelta(seconds=5))
+    msg = SimpleNamespace(voice=voice, audio=None, document=None, caption=None)
+    capture = await bot._prepare(state, [msg], "test")
+    assert capture.extra_text == "Orchid pilot"
+    assert capture.pending_files[0].read_bytes() == b"recording"
+    assert [c.kwargs["model"] for c in create.call_args_list] == ["gpt-4o-transcribe", "whisper-1"]
+
+
+def test_capture_and_embeddings_share_transport_only(tmp_path: Path) -> None:
+    cfg = config.Config(
+        "123:fake", "key", "test", {42}, tmp_path / "vault", capture_provider="openai"
+    )
+    state = bot.BotState(cfg, state_dir=tmp_path / "state", anthropic=MagicMock())
+    embedder = state._semantic_index.embedder
+    assert embedder._client is not state.capture_client
+    assert embedder._client._client is state.capture_client._client

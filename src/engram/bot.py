@@ -61,6 +61,7 @@ from .note_writer import (
     extract_urls,
     render_merge,
 )
+from .openai_capture import openai_http
 from .pdf import extract_pdf_text
 from .relinker import relink_note
 from .retro import merge_duplicate_notes
@@ -180,7 +181,9 @@ class BotState:
         self.config = config
         self.anthropic = anthropic or Anthropic(api_key=config.anthropic_api_key)
         self.capture_client = (
-            OpenAI(api_key=config.openai_api_key, max_retries=1, timeout=25)
+            OpenAI(
+                api_key=config.openai_api_key, max_retries=1, timeout=25, http_client=openai_http()
+            )
             if config.capture_provider == "openai"
             else self.anthropic
         )
@@ -615,9 +618,29 @@ async def _fetch_sources(state: BotState, urls: list[str]) -> dict[str, str]:
 
 
 async def _duplicate(state: BotState, title: str | None, body: str) -> Path | None:
+    if (
+        title is None
+        and body.strip()
+        and not state.config.folder_first
+        and state._semantic_index.enabled
+    ):
+        recent = state.journal.recent_original(body)
+        if recent:
+            path = state.config.base_dir / recent["path"]
+            try:
+                if (
+                    state.permitted(path)
+                    and path.resolve() == state.config.base_dir.resolve() / recent["path"]
+                    and path.stat().st_size == len(recent["after"])
+                    and await asyncio.to_thread(read_current, path) == recent["after"]
+                ):
+                    log.info("Duplicate suggestion from unchanged capture")
+                    return path
+            except (Conflict, OSError, ValueError, RuntimeError):
+                pass
     try:
         return await asyncio.to_thread(
-            find_semantic_duplicate, state._semantic_index, state.anthropic, title, body
+            find_semantic_duplicate, state._semantic_index, state.capture_client, title, body
         )
     except Exception:
         log.exception("Semantic lookup unavailable")
@@ -1188,7 +1211,19 @@ async def _prepare(
     elif voice:
         if not state.config.openai_api_key:
             raise RuntimeError("Voice transcription is disabled")
-        text = await asyncio.to_thread(transcribe, path, state.config.openai_api_key)
+        duration = getattr(first.voice or first.audio, "duration", None)
+        if isinstance(duration, timedelta):
+            duration = duration.total_seconds()
+        if state.config.capture_provider == "openai" and duration and 0 < duration <= 60:
+            text = await asyncio.to_thread(
+                transcribe,
+                path,
+                state.config.openai_api_key,
+                duration=duration,
+                client=state.capture_client,
+            )
+        else:
+            text = await asyncio.to_thread(transcribe, path, state.config.openai_api_key)
         if not text:
             raise RuntimeError("Transcription failed")
         if directory:
@@ -2057,6 +2092,7 @@ def make_handlers(state: BotState):
                 state._semantic_index,
                 state.anthropic,
                 note_paths,
+                judge_client=state.capture_client,
             )
 
         notes = [

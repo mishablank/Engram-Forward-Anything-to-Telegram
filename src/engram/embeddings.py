@@ -43,7 +43,9 @@ class OpenAIEmbedder:
     def __init__(self, api_key: str, model: str = EMBEDDING_MODEL, dim: int = EMBEDDING_DIM):
         from openai import OpenAI
 
-        self._client = OpenAI(api_key=api_key)
+        from .openai_capture import openai_http
+
+        self._client = OpenAI(api_key=api_key, http_client=openai_http())
         self._model = model
         self.dim = dim
 
