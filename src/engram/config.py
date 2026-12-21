@@ -18,6 +18,7 @@ DEFAULT_CATEGORIES: tuple[str, ...] = (
 DEFAULT_CATEGORY = "Other"
 
 SUMMARY_MODEL = "claude-sonnet-4-6"
+OPENAI_CAPTURE_MODEL = "gpt-5.4-mini"
 REDO_MODEL = "claude-opus-4-7"
 VISION_MODEL = "claude-haiku-4-5"
 MERGE_MODEL = "claude-sonnet-4-6"
@@ -43,6 +44,7 @@ class Config:
     categories: tuple[str, ...] = field(default=DEFAULT_CATEGORIES)
     folder_first: bool = False
     private_folders: tuple[str, ...] = ()
+    capture_provider: str = "anthropic"
 
 
 def load_config() -> Config:
@@ -50,6 +52,11 @@ def load_config() -> Config:
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     api_key = os.environ["ANTHROPIC_API_KEY"]
     openai_key = os.environ.get("OPENAI_API_KEY") or None
+    provider = os.getenv("CAPTURE_PROVIDER", "anthropic").strip().lower()
+    if provider not in {"anthropic", "openai"}:
+        raise RuntimeError("CAPTURE_PROVIDER must be anthropic or openai")
+    if provider == "openai" and not openai_key:
+        raise RuntimeError("OpenAI capture requires OPENAI_API_KEY")
     allowed = {
         int(x.strip()) for x in os.environ.get("ALLOWED_USER_IDS", "").split(",") if x.strip()
     }
@@ -67,6 +74,7 @@ def load_config() -> Config:
         telegram_token=token,
         anthropic_api_key=api_key,
         openai_api_key=openai_key,
+        capture_provider=provider,
         allowed_user_ids=allowed,
         base_dir=base_dir,
         categories=categories,

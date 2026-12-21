@@ -4,9 +4,11 @@ import base64
 import logging
 from pathlib import Path
 
-from anthropic import Anthropic
+from anthropic import Anthropic, AnthropicError
+from openai import OpenAI, OpenAIError
 
 from .config import VISION_MODEL
+from .openai_capture import complete
 
 log = logging.getLogger(__name__)
 
@@ -19,7 +21,7 @@ OCR_PROMPT = (
 )
 
 
-def ocr_image(image_path: Path, client: Anthropic) -> str | None:
+def ocr_image(image_path: Path, client: Anthropic | OpenAI) -> str | None:
     try:
         data = base64.b64encode(image_path.read_bytes()).decode()
     except OSError as e:
@@ -36,6 +38,16 @@ def ocr_image(image_path: Path, client: Anthropic) -> str | None:
         media_type = "image/webp"
 
     try:
+        if isinstance(client, OpenAI):
+            text = complete(
+                client,
+                [
+                    {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}},
+                    {"type": "text", "text": OCR_PROMPT},
+                ],
+                limit=2000,
+            )
+            return text if text and text.upper() != "NONE" else None
         resp = client.messages.create(
             model=VISION_MODEL,
             max_tokens=2000,
@@ -56,8 +68,8 @@ def ocr_image(image_path: Path, client: Anthropic) -> str | None:
                 }
             ],
         )
-    except Exception as e:
-        log.warning("OCR failed for %s: %s", image_path, e)
+    except (AnthropicError, OpenAIError, OSError, RuntimeError, ValueError) as exc:
+        log.warning("OCR failed (%s)", type(exc).__name__)
         return None
 
     text = "".join(

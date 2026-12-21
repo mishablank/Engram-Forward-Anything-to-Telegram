@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 from anthropic import Anthropic, AnthropicError, DefaultHttpxClient
+from openai import OpenAI, OpenAIError
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
@@ -35,6 +36,7 @@ from . import gitsafe, pending_store
 from .config import (
     DEFAULT_CATEGORY,
     ENTITY_TYPE_FOLDERS,
+    OPENAI_CAPTURE_MODEL,
     SUMMARY_MODEL,
     Config,
     load_config,
@@ -177,6 +179,11 @@ class BotState:
     ):
         self.config = config
         self.anthropic = anthropic or Anthropic(api_key=config.anthropic_api_key)
+        self.capture_client = (
+            OpenAI(api_key=config.openai_api_key, max_retries=1, timeout=25)
+            if config.capture_provider == "openai"
+            else self.anthropic
+        )
         self._vault_index: VaultIndex = VaultIndex()
         self._vault_loaded_at: float = 0.0
         self._media_groups: dict[str, _GroupBuffer] = {}
@@ -509,7 +516,7 @@ async def _stage_photos(
                 return target, ""
             transcript = target.with_suffix(".txt")
             if not transcript.exists():
-                text = await asyncio.to_thread(ocr_image, target, state.anthropic)
+                text = await asyncio.to_thread(ocr_image, target, state.capture_client)
                 if text:
                     atomic_write(transcript, text.encode(), None)
                 return target, text or ""
@@ -625,6 +632,8 @@ async def _process_messages(
     if raw_text.strip() and not private:
         media = bool(photos or (extra_text and not messages))
         short_input = raw_text.replace("\n\n", " ") if media else raw_text
+        if photos:
+            short_input = short_input.replace("\n", " ")
         brief = (
             not (redo or replace_path or urls)
             and not state.config.folder_first
@@ -649,7 +658,7 @@ async def _process_messages(
                 enrich_note,
                 raw_text,
                 index,
-                state.anthropic,
+                state.capture_client,
                 fetched,
                 state.config.categories,
                 redo=redo,
@@ -1242,7 +1251,7 @@ async def _wiki_worker(state: BotState) -> None:
     while True:
         path, token, body = await state.entities.get()
         try:
-            entities = await asyncio.to_thread(extract_entities, state.anthropic, path.stem, body)
+            entities = await asyncio.to_thread(extract_entities, state.capture_client, path.stem, body)
             async with state.writer:
                 if state.journal.operation(token)["status"] != "saved" or not is_available(path):
                     continue
@@ -2015,11 +2024,12 @@ def _vault_note_paths(base_dir: Path) -> list[Path]:
     return sorted(out)
 
 
-async def _warm_enrichment(client: Anthropic) -> None:
+async def _warm_enrichment(client: Anthropic | OpenAI) -> None:
     try:
         models = client.with_options(max_retries=0).models
-        await asyncio.to_thread(models.retrieve, SUMMARY_MODEL, timeout=3)
-    except (AnthropicError, OSError):
+        model = OPENAI_CAPTURE_MODEL if isinstance(client, OpenAI) else SUMMARY_MODEL
+        await asyncio.to_thread(models.retrieve, model, timeout=3)
+    except (AnthropicError, OpenAIError, OSError):
         log.warning("Model warmup unavailable")
 
 
@@ -2054,7 +2064,7 @@ def main() -> None:
 
     async def start(app: Application) -> None:
         await start_workers(state, app.bot)
-        state.workers.append(asyncio.create_task(_warm_enrichment(state.anthropic)))
+        state.workers.append(asyncio.create_task(_warm_enrichment(state.capture_client)))
         state.workers.append(asyncio.create_task(_warm_delivery(app)))
         if state._semantic_index.enabled:
             state.index_ready.set()
