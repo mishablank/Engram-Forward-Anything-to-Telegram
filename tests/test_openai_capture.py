@@ -112,6 +112,22 @@ def test_openai_ocr_handles_none_and_truncation(tmp_path: Path) -> None:
     assert call["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;")
 
 
+def test_excess_and_invalid_links_cannot_discard_valid_metadata() -> None:
+    ai = MagicMock(spec=OpenAI)
+    ai.chat.completions.create.return_value = reply(
+        dict(metadata(), related=[0, 99, 6, 6, 4, 1, 2, 3, 5, 7])
+    )
+    titles = [f"Orchid {n}" for n in range(1, 8)]
+    result = enrich_note(
+        "The Orchid pilot costs four pounds.", VaultIndex(titles=titles), ai, brief=True
+    )
+    assert not result.failed and result.tags == ["orchid"]
+    assert result.related == ["Orchid 6", "Orchid 4", "Orchid 1", "Orchid 2", "Orchid 3"]
+    ai.chat.completions.create.assert_called_once()
+    fmt = ai.chat.completions.create.call_args.kwargs["response_format"]
+    assert fmt["json_schema"]["schema"]["properties"]["related"]["maxItems"] == 5
+
+
 def test_missing_url_content_preserves_retryable_source() -> None:
     ai = MagicMock(spec=OpenAI)
     url = "https://example.org/unavailable"

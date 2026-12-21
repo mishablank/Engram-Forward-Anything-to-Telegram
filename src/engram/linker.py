@@ -240,7 +240,16 @@ Existing notes:
             "For tags, copy 2-3 important words verbatim from the input in lowercase. "
             "Preserve the word forms. Do not infer a topic or use synonyms."
         )
-        text = complete(client, raw, system=system, schema=_BRIEF_SCHEMA, limit=256)
+        properties = _BRIEF_SCHEMA["properties"]
+        schema = {
+            **_BRIEF_SCHEMA,
+            "properties": {
+                **properties,
+                "folder": {"type": "string", "enum": list(categories)},
+                "related": {**properties["related"], "maxItems": MAX_RELATED},
+            },
+        }
+        text = complete(client, raw, system=system, schema=schema, limit=256)
     else:
         resp = client.messages.create(
             model=SUMMARY_MODEL,
@@ -258,6 +267,10 @@ Existing notes:
         return None
     folder, confidence = fields["folder"], fields["confidence"]
     title, related = fields["title"], fields["related"]
+    if isinstance(client, OpenAI) and isinstance(related, list):
+        related = list(
+            dict.fromkeys(i for i in related if type(i) is int and 1 <= i <= len(index.titles))
+        )[:MAX_RELATED]
     tags = fields["tags"].split() if isinstance(fields["tags"], str) else []
     if (
         folder not in categories
