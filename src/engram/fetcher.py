@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import atexit
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 
@@ -29,27 +33,45 @@ def _resolve_redirect(url: str) -> str:
     try:
         r = httpx.head(url, follow_redirects=True, timeout=10.0)
         return str(r.url)
-    except Exception as e:
-        log.warning("Could not resolve redirect for %s: %s", url, e)
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+        log.warning("Could not resolve redirect (%s)", type(exc).__name__)
         return url
+
+
+@cache
+def _reader() -> httpx.Client:
+    # Reuse TLS connections, never a page or a previous capture's cookies.
+    client = httpx.Client(
+        limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=60),
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+        timeout=TIMEOUT,
+        headers={"Accept": "text/markdown"},
+        follow_redirects=True,
+    )
+    atexit.register(client.close)
+    return client
 
 
 def _fetch_via_jina(url: str) -> str | None:
     try:
-        resp = httpx.get(
-            f"{JINA_READER}{url}",
-            timeout=TIMEOUT,
-            headers={"Accept": "text/markdown"},
-            follow_redirects=True,
-        )
+        reader = _reader()
+        target = f"{JINA_READER}{url}"
+        try:
+            resp = reader.get(target)
+        except httpx.RemoteProtocolError:
+            # A peer can close an idle connection just as we reuse it.
+            resp = reader.get(target)
         resp.raise_for_status()
         text = resp.text.strip()
         if len(text) > MAX_CHARS:
             text = text[:MAX_CHARS] + "\n...[truncated]"
         log.info("Fetched %s via Jina (%d chars)", url, len(text))
         return text
-    except Exception as e:
-        log.warning("Jina fetch failed for %s: %s", url, e)
+    except httpx.HTTPStatusError as exc:
+        log.warning("Jina fetch returned HTTP %d", exc.response.status_code)
+        return None
+    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+        log.warning("Jina fetch failed (%s)", type(exc).__name__)
         return None
 
 
@@ -96,10 +118,13 @@ def fetch_urls(urls: list[str]) -> dict[str, str]:
         if content is None:
             continue
         results[url] = content
-        for followup in _discover_followups(content, url):
-            if followup in results:
-                continue
-            sub = fetch_url(followup)
-            if sub is not None:
-                results[followup] = sub
+        followups = [u for u in _discover_followups(content, url) if u not in results]
+        if len(followups) > 1:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                pages = list(pool.map(fetch_url, followups))
+        else:
+            pages = [fetch_url(u) for u in followups]
+        for target, page in zip(followups, pages):
+            if page is not None:
+                results[target] = page
     return results

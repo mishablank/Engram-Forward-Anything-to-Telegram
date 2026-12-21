@@ -1089,3 +1089,106 @@ async def test_report_photos_without_ocr_text_and_keep_all_files(
     assert ("review: pending" in content) is (readable < 2)
     assert content.count("![[attachments/") == 2
     assert len(list((tmp_path / "vault").rglob("*.jpg"))) == 2
+
+
+def test_reader_reuses_connections_without_reusing_content_or_cookies(monkeypatch) -> None:
+    import httpx
+
+    from engram import fetcher
+
+    requests = []
+
+    def respond(transport, request: httpx.Request) -> httpx.Response:
+        requests.append((transport, request))
+        return httpx.Response(
+            200,
+            text=f"Revision {len(requests)}",
+            headers={"Set-Cookie": "sid=untrusted; Path=/"},
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    url = "https://example.org/updates"
+    assert fetcher.fetch_url(url) == "Revision 1"
+    assert fetcher.fetch_url(url) == "Revision 2"
+    assert requests[0][0] is requests[1][0]
+    assert all("cookie" not in req.headers for _, req in requests)
+    assert all(req.headers["accept"] == "text/markdown" for _, req in requests)
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected"),
+    [([None, 200], "Fresh page"), ([None, None], None), ([429], None)],
+)
+def test_reader_retries_a_disconnected_get_only_once(
+    responses: list[int | None], expected: str | None, monkeypatch
+) -> None:
+    import httpx
+
+    from engram import fetcher
+
+    attempts = []
+
+    def respond(transport, request: httpx.Request) -> httpx.Response:
+        attempts.append(request.method)
+        status = responses[len(attempts) - 1]
+        if status is None:
+            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+        return httpx.Response(status, text="Fresh page")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    assert fetcher.fetch_url("https://example.org/page") == expected
+    assert attempts == ["GET"] * len(responses)
+
+
+def test_whisper_reuses_connections_and_isolates_credentials(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import httpx
+
+    from engram.whisper import transcribe
+
+    requests = []
+
+    def respond(transport, request: httpx.Request) -> httpx.Response:
+        requests.append((transport, request.headers, request.read()))
+        return httpx.Response(
+            200,
+            json={"text": f"Audio {len(requests)}"},
+            headers={"Set-Cookie": "sid=untrusted; Path=/"},
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    for n, key in enumerate(("test-a", "test-a", "test-b"), 1):
+        audio = tmp_path / f"clip-{n}.ogg"
+        audio.write_bytes(f"recording {n}".encode())
+        assert transcribe(audio, key) == f"Audio {n}"
+        _, headers, body = requests[-1]
+        assert headers["authorization"] == f"Bearer {key}"
+        assert "cookie" not in headers
+        assert audio.read_bytes() in body and b"whisper-1" in body
+    assert requests[0][0] is requests[1][0]
+
+
+def test_linked_pages_fetch_in_parallel_once_in_source_order(monkeypatch) -> None:
+    from engram import fetcher
+
+    source = "https://example.org/article"
+    linked = [f"https://example.org/{i}" for i in range(3)]
+    calls = []
+    barrier = threading.Barrier(3, timeout=2)
+
+    def fetch(url: str) -> str:
+        calls.append(url)
+        if url == source:
+            return "https://t.co/a https://t.co/b https://t.co/c https://t.co/d https://t.co/e"
+        barrier.wait()
+        return f"page {url}"
+
+    redirect = dict(zip("abcde", [linked[0], *linked, "https://example.org/skipped"]))
+    monkeypatch.setattr(fetcher, "fetch_url", fetch)
+    monkeypatch.setattr(fetcher, "_resolve_redirect", lambda url: redirect[url[-1]])
+    data = fetcher.fetch_urls([source])
+    assert list(data) == [source, *linked]
+    assert sorted(calls) == sorted(data)
+    assert all(data[url] == f"page {url}" for url in linked)
