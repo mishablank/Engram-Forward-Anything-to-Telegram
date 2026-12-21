@@ -50,7 +50,7 @@ from .entities import (
 from .fetcher import fetch_urls
 from .inbox import clear_pending, find_pending, move_note, preview
 from .journal import Conflict, Journal, atomic_write, read_current
-from .linker import answer_from_vault, enrich_note
+from .linker import Enrichment, answer_from_vault, enrich_note
 from .note_writer import (
     EMBED_RE,
     CapturedMessage,
@@ -193,6 +193,7 @@ class BotState:
         self._receipt_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.writer = asyncio.Lock()
         self.media_slots = asyncio.Semaphore(3)
+        self.album_downloads: dict[Path, asyncio.Task] = {}
         self.fetch_slots = asyncio.Semaphore(3)
         embedder = OpenAIEmbedder(api_key=config.openai_api_key) if config.openai_api_key else None
         self.dirty: set[Path] = set()
@@ -467,14 +468,40 @@ async def _download_voice(message: Message) -> Path:
     return Path(tmp_path)
 
 
+def _prefetch_album_photo(state: BotState, message: Message, directory: Path) -> None:
+    # The final album order isn't known yet. Stage by message ID until it settles.
+    target = directory / f"incoming-{message.message_id}.jpg"
+
+    async def download() -> None:
+        try:
+            async with state.media_slots:
+                directory.mkdir(parents=True, exist_ok=True)
+                path = await _download_photo(message, directory, -message.message_id)
+                path.replace(target)
+        except (TelegramError, OSError):
+            log.warning("Album prefetch failed, retrying at capture")
+        finally:
+            state.album_downloads.pop(target, None)
+
+    if len(state.album_downloads) < 10:
+        state.album_downloads[target] = asyncio.create_task(download())
+
+
 async def _stage_photos(
     state: BotState, photos: list[tuple[int, Message]], directory: Path, ocr: bool
 ) -> tuple[list[Path], str]:
     directory.mkdir(parents=True, exist_ok=True)
 
     async def stage(index: int, message: Message) -> tuple[Path, str]:
+        target = directory / f"photo-{index}.jpg"
+        if getattr(message, "media_group_id", None) and not target.exists():
+            incoming = directory / f"incoming-{message.message_id}.jpg"
+            task = state.album_downloads.get(incoming)
+            if task:
+                await task
+            if incoming.exists():
+                incoming.replace(target)
         async with state.media_slots:
-            target = directory / f"photo-{index}.jpg"
             if not target.exists():
                 downloaded = await _download_photo(message, directory, index)
                 downloaded.replace(target)
@@ -579,11 +606,10 @@ async def _process_messages(
         else:
             temporary = tempfile.TemporaryDirectory()
             directory = Path(temporary.name)
-        staged, recognized = await _stage_photos(
-            state, photos, directory, not private and not raw_text.strip()
-        )
-        if recognized:
-            raw_text = recognized
+        if not raw_text.strip() or private:
+            staged, recognized = await _stage_photos(state, photos, directory, not private)
+            if recognized:
+                raw_text = recognized
 
     folder = DEFAULT_CATEGORY
     title = None
@@ -594,35 +620,51 @@ async def _process_messages(
     candidate = None
     brief = False
     if raw_text.strip() and not private:
-        fetched = await _fetch_sources(state, urls) if urls else {}
+        media = bool(photos or (extra_text and not messages))
+        short_input = raw_text.replace("\n\n", " ") if media else raw_text
         brief = (
-            not (redo or replace_path or urls or photos or pending_files or extra_text)
+            not (redo or replace_path or urls)
             and not state.config.folder_first
-            and len(messages) == 1
-            and messages[0].text == raw_text
-            and not (forward_info or _extract_forward_info(messages))
+            and (
+                media
+                or (
+                    len(messages) == 1
+                    and messages[0].text == raw_text
+                    and not (forward_info or _extract_forward_info(messages))
+                )
+            )
             and len(raw_text) <= 280
-            and raw_text.isprintable()
+            and short_input.isprintable()
             and not re.search(r"www\.|://|[<>\[\]`{}#]", raw_text, re.IGNORECASE)
             and len(re.findall(r"[.!?。！？]+(?:\s|$)", raw_text)) <= 2
         )
-        index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
-        request = asyncio.to_thread(
-            enrich_note,
-            raw_text,
-            index,
-            state.anthropic,
-            fetched,
-            state.config.categories,
-            redo=redo,
-            brief=brief,
-        )
-        if brief:
-            # The entire note is known before the title is generated. Only suggest
-            # matches here. Automatic merges still require an exact URL.
-            enrichment, candidate = await asyncio.gather(request, _duplicate(state, None, raw_text))
+
+        async def enrich() -> tuple[Enrichment, Path | None]:
+            fetched = await _fetch_sources(state, urls) if urls else {}
+            index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
+            request = asyncio.to_thread(
+                enrich_note,
+                raw_text,
+                index,
+                state.anthropic,
+                fetched,
+                state.config.categories,
+                redo=redo,
+                brief=brief,
+            )
+            if brief:
+                # The whole note is known before its title. Only exact URLs auto-merge.
+                note, match = await asyncio.gather(request, _duplicate(state, None, raw_text))
+                return note, match
+            return await request, None
+
+        if photos and not staged:
+            async with asyncio.TaskGroup() as group:
+                download = group.create_task(_stage_photos(state, photos, directory, False))
+                enrichment, candidate = await enrich()
+            staged, _ = download.result()
         else:
-            enrichment = await request
+            enrichment, candidate = await enrich()
         failed = enrichment.failed
         if failed and replace_path:
             raise RuntimeError("Enrichment unavailable, previous note retained")
@@ -636,7 +678,8 @@ async def _process_messages(
         title = enrichment.title or None
         body_text = enrichment.summary or raw_text
         related, tags = list(enrichment.related), enrichment.tags
-        source_type = enrichment.source_type
+        source_type = "image" if photos and brief else enrichment.source_type
+
     if forced_folder is not None:
         folder = forced_folder
 
@@ -922,6 +965,8 @@ def _intake(state: BotState, update: Update) -> bool:
         MEDIA_GROUP_DEBOUNCE if album else 0,
     )
     if token:
+        if album and state.workers and not state.config.folder_first and state._pending_files_dir:
+            _prefetch_album_photo(state, message, state._pending_files_dir / token)
         state.ready.set()
         state.receipts.put_nowait(token)
     return True
@@ -1257,9 +1302,11 @@ async def start_workers(state: BotState, tg: Bot) -> None:
 
 
 async def stop_workers(state: BotState) -> None:
-    for worker in state.workers:
+    workers = [*state.workers, *state.album_downloads.values()]
+    for worker in workers:
         worker.cancel()
-    await asyncio.gather(*state.workers, return_exceptions=True)
+    await asyncio.gather(*workers, return_exceptions=True)
+    state.album_downloads.clear()
     state.workers.clear()
 
 

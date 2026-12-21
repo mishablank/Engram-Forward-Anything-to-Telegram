@@ -752,3 +752,247 @@ async def test_redo_uses_message_identity_and_keeps_later_changes(
         assert ai.call_count == 2
     finally:
         await bot.stop_workers(state)
+
+
+@pytest.mark.parametrize("suffix", [".pdf", ".docx", ".mp3", ".ogg", ".txt", ".jpg"])
+async def test_short_media_keeps_transcript_and_runs_search_in_parallel(
+    tmp_path: Path, monkeypatch, suffix: str
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    text = "The train leaves platform 12 at 18:40."
+    fence = threading.Barrier(2, timeout=2)
+    original = tmp_path / f"input{suffix}"
+    original.write_bytes(b"original source")
+    photos = suffix == ".jpg"
+
+    def lookup(index, model, title, body):
+        assert body == text
+        fence.wait()
+
+    def metadata(**kwargs):
+        assert kwargs["model"] == "claude-sonnet-4-6"
+        assert kwargs["max_tokens"] == 256
+        fence.wait()
+        return model_reply(
+            '{"folder":"Personal","confidence":"high","title":"Train departure at 18:40",'
+            '"tags":"train travel","related":[]}'
+        )
+
+    state.anthropic.messages.create.side_effect = metadata
+    monkeypatch.setattr(bot, "find_semantic_duplicate", lookup)
+    monkeypatch.setattr(bot, "_download_photo", AsyncMock(return_value=original))
+    monkeypatch.setattr(bot, "ocr_image", lambda *_: text)
+    messages = [SimpleNamespace(photo=True, text=None, caption=None)] if photos else []
+    path, _ = await bot._process_messages(
+        state,
+        messages,
+        token="short",
+        extra_text="" if photos else text,
+        pending_files=[] if photos or suffix == ".txt" else [original],
+        forward_info={"from": "test"},
+    )
+    saved = path.read_text()
+    assert f"- {text}" in saved and "#train #travel" in saved
+    assert state.journal.operation("short")["source"] == text
+    if photos:
+        assert "source-type: image" in saved
+    if suffix != ".txt":
+        assert next((path.parent / "attachments").iterdir()).read_bytes() == b"original source"
+
+
+@pytest.mark.parametrize("raw", ["Visit https://example.org", "# Heading", "Long " * 90, "a\tb"])
+async def test_complex_media_still_uses_full_prompt(tmp_path: Path, monkeypatch, raw: str) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    state.anthropic.messages.create.return_value = model_reply(
+        '{"title":"Report","summary":"- details","folder":"AI","confidence":"high"}'
+    )
+    await bot._process_messages(state, [], extra_text=raw)
+    state.anthropic.messages.create.assert_called_once()
+    assert state.anthropic.messages.create.call_args.kwargs["max_tokens"] == 4000
+
+
+async def test_captioned_photo_overlaps_download_with_url_enrichment(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    url = "https://example.org/read"
+    ready = threading.Event()
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"photo")
+    message = SimpleNamespace(photo=True, caption=url, text=None)
+
+    async def download(*args) -> Path:
+        assert await asyncio.to_thread(ready.wait, 2)
+        return photo
+
+    def enrich(raw, index, model, fetched, *args, **kwargs):
+        assert fetched == {url: "page text"}
+        ready.set()
+        return Enrichment("Article", "summary", [], ["article"])
+
+    monkeypatch.setattr(bot, "_download_photo", download)
+    monkeypatch.setattr(bot, "fetch_urls", lambda urls: {url: "page text"})
+    monkeypatch.setattr(bot, "enrich_note", enrich)
+    path, _ = await bot._process_messages(state, [message], forward_info={"from": "test"})
+    assert "![[attachments/" in path.read_text() and url in path.read_text()
+
+
+async def test_prefetch_during_album_wait_keeps_order_and_avoids_redownload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    tg = client()
+    calls = []
+    ready = asyncio.Event()
+
+    async def download(message, directory: Path, n: int) -> Path:
+        calls.append(message.message_id)
+        file = directory / f"{n}.jpg"
+        file.write_text(str(message.message_id))
+        if len(calls) == 2:
+            ready.set()
+        return file
+
+    monkeypatch.setattr(bot, "_download_photo", download)
+    monkeypatch.setattr(bot, "ocr_image", lambda p, c: p.read_text())
+    monkeypatch.setattr(bot, "enrich_note", lambda t, *a, **k: Enrichment("Album", t, [], []))
+    monkeypatch.setattr(bot, "MEDIA_GROUP_DEBOUNCE", 15)
+    await bot.start_workers(state, tg)
+    try:
+        for i in (2, 1):
+            raw = update(tg, i).to_dict()
+            del raw["message"]["text"]
+            raw["message"]["media_group_id"] = "album"
+            raw["message"]["photo"] = [
+                {"file_id": str(i), "file_unique_id": str(i), "width": 20, "height": 20}
+            ]
+            await bot.CaptureQueue(state).put(Update.de_json(raw, tg))
+        await asyncio.wait_for(ready.wait(), 1)
+        assert not list(tmp_path.rglob("*.md"))
+        with state.journal.db as db:
+            db.execute("UPDATE jobs SET due=0 WHERE album='album'")
+        state.ready.set()
+        await drain(state)
+        assert sorted(calls) == [1, 2]
+        assert "1\n\n2" in next(tmp_path.rglob("*.md")).read_text()
+    finally:
+        await bot.stop_workers(state)
+
+
+@pytest.mark.parametrize("problem", ["", "repeat", "incomplete", "error"])
+def test_long_article_parallel_enrichment_is_grounded_or_reverts(problem: str) -> None:
+    from engram.linker import enrich_note
+    from engram.vault import VaultIndex
+
+    url = "https://example.org/report"
+    page = "Evidence supporting the published findings. " * 200
+    client = MagicMock()
+    fence = threading.Barrier(3, timeout=2)
+    full = model_reply('{"title":"Full","summary":"- Original summary","folder":"AI"}')
+    sections = [
+        ["Headline finding", "Research scope"],
+        ["Trial design", "Sampling method", "Intervention", "Measured effect"],
+        ["Sample limitations", "Funding", "Follow up", "Open questions"],
+    ]
+
+    def respond(**kwargs):
+        assert kwargs["model"] == "claude-sonnet-4-6"
+        content = kwargs["messages"][0]["content"]
+        if isinstance(content, str):
+            return full
+        assert page in content[0]["text"] and url in content[0]["text"]
+        fence.wait()
+        role = content[-1]["text"]
+        i = next(j for j in range(3) if f"Part {j + 1}/3" in role)
+        bullets = [f"- {line}." for line in sections[i]]
+        if i == 0:
+            return model_reply(
+                json.dumps(
+                    {
+                        "title": "Trial",
+                        "summary": "\n".join(bullets),
+                        "source_type": "paper",
+                        "tags": ["study"],
+                        "folder": "AI",
+                        "confidence": "high",
+                        "related": ["Real", "Bogus"],
+                    }
+                )
+            )
+        if i == 2 and problem:
+            if problem == "error":
+                raise TimeoutError()
+            if problem == "repeat":
+                bullets[1] = "- HEADLINE finding!"
+            else:
+                bullets.pop()
+        return model_reply("\n".join(bullets))
+
+    client.messages.create.side_effect = respond
+    result = enrich_note(url, VaultIndex(titles=["Real"]), client, {url: page})
+    if problem:
+        assert result.title == "Full"
+        assert client.messages.create.call_count == 4
+    else:
+        assert result.summary.splitlines() == [f"- {line}." for part in sections for line in part]
+        assert result.related == ["Real"] and result.tags == ["study"]
+        assert result.source_type == "paper" and result.confidence == "high"
+        assert client.messages.create.call_count == 3
+
+
+async def test_album_prefetch_failure_retries_at_capture(tmp_path: Path, monkeypatch) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    message = SimpleNamespace(message_id=7, media_group_id="group")
+    staging = tmp_path / "photos"
+    photo = tmp_path / "original.jpg"
+    photo.write_bytes(b"complete")
+    download = AsyncMock(side_effect=[TimedOut(), photo])
+    monkeypatch.setattr(bot, "_download_photo", download)
+    bot._prefetch_album_photo(state, message, staging)
+    paths, _ = await bot._stage_photos(state, [(1, message)], staging, False)
+    assert len(paths) == 1 and paths[0].read_bytes() == b"complete"
+    assert download.await_count == 2 and not state.album_downloads
+
+
+async def test_album_prefetch_shutdown_does_not_publish_partial_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    started = asyncio.Event()
+
+    async def block(message, directory: Path, n: int) -> Path:
+        (directory / f"download-{n}.jpg").write_bytes(b"partial")
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(bot, "_download_photo", block)
+    staging = tmp_path / "photos"
+    msg = SimpleNamespace(message_id=1, media_group_id="group")
+    bot._prefetch_album_photo(state, msg, staging)
+    await asyncio.wait_for(started.wait(), 1)
+    await bot.stop_workers(state)
+    assert not state.album_downloads
+    assert not list(staging.glob("incoming-*"))
+    assert not list(staging.glob("photo-*"))
+
+
+@pytest.mark.parametrize("case", ["short", "redo", "mixed", "multiple"])
+def test_article_fanout_only_for_single_long_url(case: str) -> None:
+    from engram.linker import enrich_note
+    from engram.vault import VaultIndex
+
+    url = "https://example.org/report"
+    fetched = {url: "facts " * (20 if case == "short" else 1200)}
+    if case == "multiple":
+        fetched["https://example.org/more"] = "other page"
+    client = MagicMock()
+    client.messages.create.return_value = model_reply(
+        '{"title":"Report","summary":"- details","folder":"AI","confidence":"high"}'
+    )
+    raw = f"My notes on {url}" if case == "mixed" else url
+    enrich_note(raw, VaultIndex(), client, fetched, redo=case == "redo")
+    client.messages.create.assert_called_once()
+    req = client.messages.create.call_args.kwargs
+    assert req["max_tokens"] == 4000 and "EXACTLY 10 sentences" in req["system"][0]["text"]
+    assert raw in req["messages"][0]["content"]
