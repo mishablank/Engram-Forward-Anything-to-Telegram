@@ -201,6 +201,7 @@ class BotState:
         self.writer = asyncio.Lock()
         self.media_slots = asyncio.Semaphore(3)
         self.album_downloads: dict[Path, asyncio.Task] = {}
+        self.album_notes: dict[Path, tuple[str, Enrichment, Path | None]] = {}
         self.fetch_slots = asyncio.Semaphore(3)
         embedder = OpenAIEmbedder(api_key=config.openai_api_key) if config.openai_api_key else None
         self.dirty: set[Path] = set()
@@ -253,7 +254,9 @@ class BotState:
     def _drop_pending_files(self, token: str) -> None:
         if self._pending_files_dir is None:
             return
-        shutil.rmtree(self._pending_files_dir / token, ignore_errors=True)
+        directory = self._pending_files_dir / token
+        self.album_notes.pop(directory, None)
+        shutil.rmtree(directory, ignore_errors=True)
 
     def persist_pending(self, token: str | None = None) -> None:
         if self._state_dir is None:
@@ -475,6 +478,61 @@ async def _download_voice(message: Message) -> Path:
     return Path(tmp_path)
 
 
+def _short_content(text: str) -> bool:
+    return (
+        len(text) <= 280
+        and text.isprintable()
+        and not re.search(r"www\.|://|[<>\[\]`{}#]", text, re.IGNORECASE)
+        and len(re.findall(r"[.!?。！？]+(?:\s|$)", text)) <= 2
+    )
+
+
+async def _prefetch_album_text(state: BotState, target: Path) -> None:
+    directory = target.parent
+    if state.config.folder_first:
+        return
+    rows = state.journal.db.execute(
+        "SELECT message_id,payload FROM messages WHERE token=? ORDER BY message_id",
+        (directory.name,),
+    ).fetchall()
+    if len(rows) < 2 or any(not r[1] or json.loads(r[1]).get("caption") for r in rows):
+        return
+    text = await asyncio.to_thread(ocr_image, target, state.capture_client)
+    if not text:
+        return
+    atomic_write(target.with_suffix(".txt"), text.encode(), None)
+    parts = [directory / f"incoming-{row[0]}.txt" for row in rows]
+    if not all(p.exists() for p in parts):
+        return
+    raw = "\n\n".join(p.read_text(encoding="utf-8") for p in parts)
+    if (
+        not _short_content(raw.replace("\n", " "))
+        or directory in state.album_notes
+        or len(state.album_notes) >= 10
+    ):
+        return
+    # Recheck membership after OCR. The queue still waits for late photos and captions.
+    current = state.journal.db.execute(
+        "SELECT count(*) FROM messages WHERE token=?", (directory.name,)
+    ).fetchone()[0]
+    if current != len(rows) or state.journal.job(directory.name)["status"] != "queued":
+        return
+    note, match = await asyncio.gather(
+        asyncio.to_thread(
+            enrich_note,
+            raw,
+            state.vault_index().context(raw),
+            state.capture_client,
+            {},
+            state.config.categories,
+            brief=True,
+        ),
+        _duplicate(state, None, raw),
+    )
+    if not note.failed:
+        state.album_notes[directory] = (raw, note, match)
+
+
 def _prefetch_album_photo(state: BotState, message: Message, directory: Path) -> None:
     # The final album order isn't known yet. Stage by message ID until it settles.
     target = directory / f"incoming-{message.message_id}.jpg"
@@ -485,7 +543,8 @@ def _prefetch_album_photo(state: BotState, message: Message, directory: Path) ->
                 directory.mkdir(parents=True, exist_ok=True)
                 path = await _download_photo(message, directory, -message.message_id)
                 path.replace(target)
-        except (TelegramError, OSError):
+                await _prefetch_album_text(state, target)
+        except Exception:  # noqa: BLE001 - speculative work must never block normal capture
             log.warning("Album prefetch failed, retrying at capture")
         finally:
             state.album_downloads.pop(target, None)
@@ -508,6 +567,8 @@ async def _stage_photos(
                 await task
             if incoming.exists():
                 incoming.replace(target)
+                if ocr and incoming.with_suffix(".txt").exists():
+                    incoming.with_suffix(".txt").replace(target.with_suffix(".txt"))
         async with state.media_slots:
             if not target.exists():
                 downloaded = await _download_photo(message, directory, index)
@@ -645,13 +706,14 @@ async def _process_messages(
                     and not (forward_info or _extract_forward_info(messages))
                 )
             )
-            and len(raw_text) <= 280
-            and short_input.isprintable()
-            and not re.search(r"www\.|://|[<>\[\]`{}#]", raw_text, re.IGNORECASE)
-            and len(re.findall(r"[.!?。！？]+(?:\s|$)", raw_text)) <= 2
+            and _short_content(short_input)
         )
 
         async def enrich() -> tuple[Enrichment, Path | None]:
+            if brief and staged:
+                early = state.album_notes.pop(directory, None)
+                if early and early[0] == raw_text:
+                    return early[1], early[2]
             fetched = await _fetch_sources(state, urls) if urls else {}
             index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
             request = asyncio.to_thread(
@@ -1326,6 +1388,7 @@ async def stop_workers(state: BotState) -> None:
         worker.cancel()
     await asyncio.gather(*workers, return_exceptions=True)
     state.album_downloads.clear()
+    state.album_notes.clear()
     state.workers.clear()
 
 

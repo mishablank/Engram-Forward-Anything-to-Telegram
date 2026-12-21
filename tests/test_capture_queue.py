@@ -837,44 +837,82 @@ async def test_captioned_photo_overlaps_download_with_url_enrichment(
     assert "![[attachments/" in path.read_text() and url in path.read_text()
 
 
+@pytest.mark.parametrize("folder_first", [True, False])
+async def test_album_wait_skips_ocr_when_private_or_captioned(
+    tmp_path: Path, monkeypatch, folder_first: bool
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    state.config.folder_first = folder_first
+    ocr = MagicMock()
+    monkeypatch.setattr(bot, "ocr_image", ocr)
+    for i in (1, 2):
+        caption = "Caption" if i == 2 and not folder_first else ""
+        token = state.journal.enqueue(i, 42, 42, i, json.dumps({"caption": caption}), "album", 2)
+    await bot._prefetch_album_text(state, tmp_path / token / "incoming-1.jpg")
+    ocr.assert_not_called()
+
+
+@pytest.mark.parametrize("late", ["", "photo", "caption"])
 async def test_prefetch_during_album_wait_keeps_order_and_avoids_redownload(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, late: str
 ) -> None:
     state = make_state(tmp_path, monkeypatch)
     tg = client()
     calls = []
     ready = asyncio.Event()
+    reads = []
+    summaries = []
 
     async def download(message, directory: Path, n: int) -> Path:
         calls.append(message.message_id)
         file = directory / f"{n}.jpg"
         file.write_text(str(message.message_id))
-        if len(calls) == 2:
-            ready.set()
         return file
 
+    def ocr(path: Path, client) -> str:
+        reads.append(path.read_text())
+        return path.read_text()
+
+    loop = asyncio.get_running_loop()
+
+    def enrich(text: str, *args, **kwargs) -> Enrichment:
+        summaries.append(text)
+        loop.call_soon_threadsafe(ready.set)
+        return Enrichment("Album", text, [], [])
+
     monkeypatch.setattr(bot, "_download_photo", download)
-    monkeypatch.setattr(bot, "ocr_image", lambda p, c: p.read_text())
-    monkeypatch.setattr(bot, "enrich_note", lambda t, *a, **k: Enrichment("Album", t, [], []))
+    monkeypatch.setattr(bot, "ocr_image", ocr)
+    monkeypatch.setattr(bot, "enrich_note", enrich)
     monkeypatch.setattr(bot, "MEDIA_GROUP_DEBOUNCE", 15)
     await bot.start_workers(state, tg)
     try:
-        for i in (2, 1):
+        for i in ((2, 1, 3) if late else (2, 1)):
+            if i == 3:
+                await asyncio.wait_for(ready.wait(), 2)
             raw = update(tg, i).to_dict()
             del raw["message"]["text"]
             raw["message"]["media_group_id"] = "album"
+            if i == 3 and late == "caption":
+                raw["message"]["caption"] = "Late caption"
             raw["message"]["photo"] = [
                 {"file_id": str(i), "file_unique_id": str(i), "width": 20, "height": 20}
             ]
             await bot.CaptureQueue(state).put(Update.de_json(raw, tg))
-        await asyncio.wait_for(ready.wait(), 1)
+        await asyncio.wait_for(ready.wait(), 2)
+        assert summaries[0] == "1\n\n2"
         assert not list(tmp_path.rglob("*.md"))
         with state.journal.db as db:
             db.execute("UPDATE jobs SET due=0 WHERE album='album'")
         state.ready.set()
         await drain(state)
-        assert sorted(calls) == [1, 2]
-        assert "1\n\n2" in next(tmp_path.rglob("*.md")).read_text()
+        assert sorted(calls) == ([1, 2, 3] if late else [1, 2])
+        expected = {"": "1\n\n2", "photo": "1\n\n2\n\n3", "caption": "Late caption"}[late]
+        assert sorted(reads) == (["1", "2", "3"] if late == "photo" else ["1", "2"])
+        assert summaries[-1] == expected
+        assert len(summaries) == (2 if late else 1)
+        content = next(tmp_path.rglob("*.md")).read_text()
+        assert expected in content and content.count("![[attachments/") == len(calls)
+        assert not state.album_notes
     finally:
         await bot.stop_workers(state)
 
