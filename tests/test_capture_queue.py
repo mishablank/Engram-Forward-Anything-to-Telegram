@@ -915,7 +915,7 @@ def test_long_article_parallel_enrichment_is_grounded_or_reverts(problem: str) -
                         "tags": ["study"],
                         "folder": "AI",
                         "confidence": "high",
-                        "related": ["Real", "Bogus"],
+                        "related": ["1", "999"],
                     }
                 )
             )
@@ -996,3 +996,36 @@ def test_article_fanout_only_for_single_long_url(case: str) -> None:
     req = client.messages.create.call_args.kwargs
     assert req["max_tokens"] == 4000 and "EXACTLY 10 sentences" in req["system"][0]["text"]
     assert raw in req["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "title", "ok"),
+    [
+        (
+            "I walked four miles before breakfast.",
+            "Walked Four Miles Before Breakfast Today",
+            False,
+        ),
+        ("I walked four miles today.", "Walked Four Miles Today", True),
+        ("Пробежал пять километров.", "Пробежал пять километров сегодня", False),
+    ],
+)
+async def test_short_media_titles_only_use_grounded_relative_dates(
+    tmp_path: Path, monkeypatch, raw: str, title: str, ok: bool
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    state.anthropic.messages.create.return_value = model_reply(
+        json.dumps(
+            {
+                "folder": "Health",
+                "title": title,
+                "confidence": "high",
+                "related": [],
+                "tags": "walking",
+            }
+        )
+    )
+    path, _ = await bot._process_messages(state, [], extra_text=raw)
+    assert (title in path.stem) is ok
+    assert raw in path.read_text() and "#walking" in path.read_text()
+    state.anthropic.messages.create.assert_called_once()
