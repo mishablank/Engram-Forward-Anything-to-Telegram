@@ -128,6 +128,34 @@ def test_excess_and_invalid_links_cannot_discard_valid_metadata() -> None:
     assert fmt["json_schema"]["schema"]["properties"]["related"]["maxItems"] == 5
 
 
+def test_article_links_require_source_evidence_and_valid_ids() -> None:
+    url = "https://example.org/article"
+    page = "The Orchid ferry requires a booking for every passenger."
+    titles = [
+        "2026-09-20 15-01 Keep eight seats for volunteers",
+        "2026-09-20 15-03 Orchid ferry timetable",
+        "2026-09-20 15-07 The price for cakes",
+    ]
+    ai = MagicMock(spec=OpenAI)
+    ai.chat.completions.create.return_value = reply(
+        dict(
+            metadata(),
+            source_type="article",
+            related=[1, 2, 2, 3, 0, -1, 99, True, "1"],
+            summary=["The Orchid ferry requires advance booking."],
+            tags=["ferry"],
+        )
+    )
+    result = enrich_note(url, VaultIndex(titles=titles), ai, {url: page})
+    assert result.related == [titles[1]]
+    assert not result.failed
+    call = ai.chat.completions.create.call_args.kwargs
+    prompt = call["messages"][0]["content"]
+    assert "2. Orchid ferry timetable" in prompt and "2026-09-20" not in prompt
+    schema = call["response_format"]["json_schema"]["schema"]
+    assert schema["properties"]["related"]["items"]["type"] == "integer"
+
+
 def test_missing_url_content_preserves_retryable_source() -> None:
     ai = MagicMock(spec=OpenAI)
     url = "https://example.org/unavailable"
@@ -336,6 +364,25 @@ async def test_exact_repeats_are_local_suggestions_only(
     else:
         assert result is None
         lookup.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("other", "match"),
+    [
+        ("Ferry leaves at noon. Fare is £4.", True),
+        ("Ferry leaves at noon.\n\nFare is £4.", False),
+        ("Ferry leaves at noon. Fare is £5.", False),
+        ("Ferry leaves at noon? Fare is £4.", False),
+    ],
+)
+def test_single_line_wrap_in_duplicate_suggestions(tmp_path: Path, other: str, match: bool) -> None:
+    from engram.journal import Journal
+
+    journal = Journal(None, tmp_path, "test")
+    text = "Ferry leaves at noon.\nFare is £4."
+    journal.save("photo", 42, tmp_path / "photo.md", None, text.encode(), text)
+    assert (journal.recent_original(other) is not None) is match
+    assert journal.operation("photo")["source"] == text
 
 
 @pytest.mark.parametrize("duration", [None, 0, 61, 5])

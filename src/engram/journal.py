@@ -103,13 +103,17 @@ class Journal:
         return self.db.execute("SELECT * FROM operations WHERE token=?", (token,)).fetchone()
 
     def recent_original(self, source: str) -> sqlite3.Row | None:
+        # OCR can wrap a sentence differently from the same text in a document.
+        unwrapped = source.replace("\n", " ") if "\n\n" not in source else None
         return self.db.execute(
             """SELECT path, after FROM operations
                WHERE rowid > (SELECT max(rowid) - 64 FROM operations)
                  AND status='saved' AND before IS NULL AND fallback=0
-                 AND length(after) <= 65536 AND source=?
+                 AND length(after) <= 65536 AND length(source)=length(?)
+                 AND (source=? OR (instr(source, char(10) || char(10))=0
+                                   AND replace(source, char(10), ' ')=?))
                ORDER BY rowid DESC LIMIT 1""",
-            (source,),
+            (source, source, unwrapped),
         ).fetchone()
 
     def latest(self) -> dict[int, Path]:
