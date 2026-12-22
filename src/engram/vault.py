@@ -17,6 +17,8 @@ SNIPPET_WINDOW = 80
 DEFAULT_SEARCH_K = 10
 MAX_BODY_CHARS_FOR_RAG = 4000
 SF_DATALESS = 0x40000000
+WIKI_EXCLUDES = ("Raw", "Maintenance", "index.md", "log.md", "_CLAUDE.md", "AGENTS.md", "CLAUDE.md")
+SEARCH_EXCLUDES = ("attachments", *WIKI_EXCLUDES)
 
 log = logging.getLogger("engram")
 
@@ -217,7 +219,7 @@ def excluded(path: Path, root: Path, ignore_dirs: tuple[str, ...]) -> bool:
     )
 
 
-def scan_vault(root: Path, ignore_dirs: tuple[str, ...] = ("attachments",)) -> VaultIndex:
+def scan_vault(root: Path, ignore_dirs: tuple[str, ...] = SEARCH_EXCLUDES) -> VaultIndex:
     index = VaultIndex()
     for path in root.rglob("*.md"):
         if not excluded(path, root, ignore_dirs):
@@ -229,6 +231,15 @@ def scan_vault(root: Path, ignore_dirs: tuple[str, ...] = ("attachments",)) -> V
 def _strip_frontmatter(text: str) -> str:
     fm_match = FRONTMATTER_RE.match(text)
     return text[fm_match.end() :] if fm_match else text
+
+
+def synthesis_text(body: str) -> str:
+    """Rank generated claims without counting repeated citations or the reading list."""
+    return "\n".join(
+        line
+        for line in body.partition("## Reading list")[0].splitlines()
+        if not line.startswith((">", "<!--", "# ", "Derived from "))
+    )
 
 
 def _make_snippet(body: str, terms: list[str]) -> str:
@@ -254,9 +265,12 @@ def search_vault(
     root: Path,
     query: str,
     k: int = DEFAULT_SEARCH_K,
-    ignore_dirs: tuple[str, ...] = ("attachments",),
+    ignore_dirs: tuple[str, ...] = SEARCH_EXCLUDES,
 ) -> list[SearchHit]:
-    terms = [t.lower() for t in re.split(r"\s+", query.strip()) if t.strip()]
+    words = (word.strip('.,?!:;()"') for word in query.lower().split())
+    terms = list(dict.fromkeys(word for word in words if word))
+    if len(terms) > 2:
+        terms = [word for word in terms if len(word) > 1] or terms
     if not terms:
         return []
     hits: list[SearchHit] = []
@@ -276,15 +290,19 @@ def search_vault(
         title = path.stem
         title_lower = title.lower()
         body = _strip_frontmatter(text)
+        if path.parent.name == "Synthesis":
+            body = synthesis_text(body)
         body_lower = body.lower()
         tags_in_note = set(_extract_tags(text))
-        score = 0
+        score = 20 if title_lower == query.strip().lower() else 0
         for t in terms:
             if t in title_lower:
                 score += 10
             if t in tags_in_note:
                 score += 5
-            score += body_lower.count(t)
+            count = body_lower.count(t)
+            if count:
+                score += 3 + min(count, 3)
         if score == 0:
             continue
         category = path.parent.relative_to(root).as_posix() if path.parent != root else "/"

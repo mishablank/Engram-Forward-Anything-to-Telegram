@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import hashlib
-import math
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-
-import numpy as np
 
 from engram.embeddings import SemanticIndex, _surface_text
 from engram.vault import scan_vault, search_vault
@@ -95,6 +93,49 @@ def test_surface_text_uses_title_tags_first_paragraphs(tmp_path: Path) -> None:
     assert "First paragraph here." in surface
     assert "Second paragraph." in surface
     assert "Third paragraph" not in surface
+
+
+def test_capture_body_and_synthesis_claims_reach_embeddings(tmp_path: Path) -> None:
+    note = tmp_path / "AI/Example.md"
+    _write(
+        note,
+        "---\nsource: telegram\n---\n# Example\n\n> Source: https://example.org\n\n"
+        "![[attachments/img.jpg]]\n\nA telescope in Chile.\n\nAtacama desert.\n",
+    )
+    assert "Atacama desert" in _surface_text(note)
+    assert "example.org" not in _surface_text(note)
+    wiki = tmp_path / "Synthesis/Example synthesis.md"
+    _write(
+        wiki,
+        "# Example synthesis\nDerived from 2 notes.\n\nNew data.\n\n"
+        "> [!quote]- Evidence\n> - [[First]] · More text\n\nSecond insight.\n\n"
+        "## Reading list (2)\n- [[Unrelated]]",
+    )
+    assert "Second insight" in _surface_text(wiki)
+    assert "Unrelated" not in _surface_text(wiki)
+    entity = tmp_path / "Concepts/Example.md"
+    _write(
+        entity,
+        "---\nentity-type: concept\n---\n# Topic\n\nOld lead\n\n"
+        "## Observations\n- Latest evidence ([[First]])\n\n## Mentioned in\n- [[Third]]",
+    )
+    assert "Latest evidence" in _surface_text(entity)
+    assert "Third" not in _surface_text(entity)
+
+
+def test_first_refresh_corrects_outdated_text_with_unchanged_timestamp(tmp_path: Path) -> None:
+    _write(tmp_path / "first.md", "fresh")
+    stub = StubEmbedder()
+    index = SemanticIndex(tmp_path, stub)
+    index.refresh()
+    with sqlite3.connect(index.db_path) as db:
+        db.execute("UPDATE embeddings SET text_hash='old-format'")
+    stub.calls.clear()
+    SemanticIndex(tmp_path, stub).refresh()
+    assert stub.calls == [["first\nfresh"]]
+    stub.calls.clear()
+    SemanticIndex(tmp_path, stub).refresh()
+    assert not stub.calls
 
 
 def test_refresh_embeds_each_note_once_when_unchanged(tmp_path: Path) -> None:

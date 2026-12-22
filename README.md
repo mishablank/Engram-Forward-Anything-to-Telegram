@@ -7,7 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-An *engram* is the physical trace a memory leaves in the brain — the durable scar left behind after an experience. **Engram** is a single-tenant Telegram bot that does the same thing for your chat stream: drop in a tweet, voice memo, PDF, YouTube link, or photo of a whiteboard, and Claude classifies it, summarises it, tags it, finds related notes already in your [Obsidian](https://obsidian.md/) vault, and writes a Markdown file with proper frontmatter and `[[backlinks]]`. The forgettable river of messages becomes durable, indexed memory.
+An *engram* is the physical trace a memory leaves in the brain — the durable scar left behind after an experience. **Engram** is a single-tenant Telegram bot that does the same thing for your chat stream: drop in a tweet, voice memo, PDF, YouTube link, or photo of a whiteboard, and the configured model classifies it, summarises it, tags it, finds related notes already in your [Obsidian](https://obsidian.md/) vault, and writes a Markdown file with proper frontmatter and `[[backlinks]]`. The forgettable river of messages becomes durable, indexed memory.
 
 Built as a personal second-brain pipeline; published in case it's useful to anyone else.
 
@@ -18,11 +18,11 @@ Built as a personal second-brain pipeline; published in case it's useful to anyo
 ## What it does
 
 - **Capture anything** — text, URLs, photos, voice notes, PDFs, Word docs (`.docx`/`.doc`), plain-text/code files, forwarded posts, YouTube links. Media groups (multi-photo posts) are debounced and stitched into a single note.
-- **Read the contents, not just the message** — Claude vision OCR for photos, OpenAI Whisper for voice, PyPDF/python-docx for documents, YouTube Transcript API for videos, plain HTTP fetcher for web pages.
+- **Read the contents, not just the message** — vision OCR from the configured provider for photos, OpenAI Whisper for voice, PyPDF/python-docx for documents, YouTube Transcript API for videos, plain HTTP fetcher for web pages.
 - **Automatic filing** – Forward an item in a private chat. High-confidence captures go straight to the chosen category. Ambiguous captures go to review. Set `FOLDER_FIRST=true` to choose every folder manually.
 - **Reversible deduplication** – Replayed Telegram updates are ignored. A matching source URL can trigger a merge. In automatic mode, similar titles and semantic matches are suggestions for review. The journal retains the original source, the previous note and its replacement.
 - **Entity (wiki) pages** — every capture also grows typed backbone pages under `People/`, `Concepts/`, and `Projects/`. Each entity page accumulates one grounded observation per source note plus `[[backlinks]]`, turning the chronological capture stream into a navigable wiki.
-- **Vault-grounded Q&A** — `/ask` runs a hybrid keyword + embedding retrieval over your notes and answers with Claude, with multi-turn follow-ups via Telegram reply threads.
+- **Vault-grounded Q&A** – `/ask` retrieves notes with keyword and semantic search, then sends the question, recent turns and matching excerpts to the configured capture provider. Reply with `/save` to retain a cited answer.
 - **Retroactive rebuild** — `/rebuild` git-snapshots the vault, merges existing duplicate notes, and rebuilds all entity pages from scratch. One command turns an existing note pile into the wiki.
 - **Capture controls** – Use Open for an Obsidian URI, Move to refile a newly created note, or Undo to reverse a capture. Retry is available for failed processing or enrichment.
 - **Private chats** – Only people on the allowlist can use the bot. They share one vault.
@@ -91,11 +91,11 @@ All config is via environment variables (loaded from `.env` if present). See [.e
 | Variable | Required | Purpose |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | yes | Bot token from @BotFather |
-| `ANTHROPIC_API_KEY` | yes | Default capture provider. Also handles merges, entity rebuilds and `/ask` |
+| `ANTHROPIC_API_KEY` | yes | Default capture provider. Also handles merges and entity rebuilds |
 | `ALLOWED_USER_IDS` | yes | Comma-separated Telegram numeric IDs. Only these users can talk to the bot. Find yours via [@userinfobot](https://t.me/userinfobot). |
 | `BASE_DIR` | yes | Absolute path to your Obsidian vault root |
 | `OPENAI_API_KEY` | no | Enables audio transcription, semantic dedupe, `/relink`, and semantic ranking inside `/search` and `/ask` |
-| `CAPTURE_PROVIDER` | no | Defaults to `anthropic`. With `openai`, OpenAI receives capture text, fetched pages, images, selected vault titles and tags, and up to 1,500 characters from a candidate note for uncertain duplicate checks. Also covers new entity extraction and duplicate checks during `/rebuild`. Recordings up to 60 seconds use GPT-4o Transcribe with Whisper fallback. Longer recordings and those with unknown duration use Whisper. |
+| `CAPTURE_PROVIDER` | no | Defaults to `anthropic`. With `openai`, OpenAI receives capture text, fetched pages, images, selected vault titles and tags, and up to 1,500 characters from a candidate note for uncertain duplicate checks. Also covers `/ask`, new entity extraction and duplicate checks during `/rebuild`. Recordings up to 60 seconds use GPT-4o Transcribe with Whisper fallback. Longer recordings and those with unknown duration use Whisper. |
 | `CATEGORIES` | no | Comma-separated folder names. Default: `AI,Crypto,Startups/YC,Personal,Health,Reading,Other` |
 | `LOG_FILE` | no | Defaults to `~/.engram.log` with owner-only permissions and rotation |
 | `ENGRAM_STATE_DIR` | no | Dedicated, persistent directory outside the vault. Defaults to `~/.engram` |
@@ -108,7 +108,8 @@ All config is via environment variables (loaded from `.env` if present). See [.e
 |---|---|
 | `/start` | Show usage hint with the current category list |
 | `/search <query>` | Hybrid (keyword + embedding) search across titles, tags, and bodies |
-| `/ask <question>` | RAG over your vault. Reply to my answer to continue the thread (up to 6 turns) |
+| `/ask <question>` | Ask about your vault. Reply to continue the thread (up to 6 turns) |
+| `/save` | Reply to a cited answer within an hour, before a bot restart, to store it under `Answers/` |
 | `/inbox` | List notes flagged for review (low-confidence routing) |
 | `/review` | Walk pending notes one at a time with move / mark-reviewed / delete buttons |
 | `/relink [folder]` | Refresh related-note backlinks. No arg = last capture; with arg = entire folder |
@@ -117,6 +118,16 @@ All config is via environment variables (loaded from `.env` if present). See [.e
 | `/edit <text>` | Replace the source of the last capture and re-enrich |
 | `/undo` | Reverse the last unchanged capture in this chat. Restore a merged or edited note, or remove a new one |
 | `/refresh` | Reconcile external edits immediately. Background reconciliation runs every ten minutes |
+
+### Continuous wiki maintenance
+
+Run `python -B -m engram.wiki` from the project directory after starting the bot once. Use the same vault and state directory as the bot. Schedule this command every ten minutes with a single non-overlapping job. It requires `CAPTURE_PROVIDER=openai` and consumes API credits for new or revised evidence. The command preserves original notes and uses the existing observations and inline entity links. Avoid using `/rebuild` for routine maintenance.
+
+- Synthesis pages compare two or more sources. Folder overviews group captures by top-level folder and include associated entities. The model selects numbered passages. Engram copies the quoted text from the local source and requests a second model review of each claim. Edited pages are preserved. Failed generations retry after six hours or sooner if the evidence changes.
+- `index.md`, `log.md` and `Maintenance/Health.md` provide navigation, activity and a review queue. The maintenance job skips incomplete local scans. The bot searches sources, entities, syntheses and saved answers. Raw files and maintenance documents stay out of search. Generated answers and synthesis pages are excluded from new synthesis inputs.
+- Initial maintenance snapshots eligible source Markdown in `Raw/Notes`. Once this folder exists, new non-private captures also retain the submitted text, available web extracts and media in `Raw/Captures` and `Raw/Media`. The archive syncs with the vault and survives undo. Old websites are not fetched again.
+- Daily local backups rotate through seven weekday ZIP files in `ENGRAM_STATE_DIR/wiki-backups`. Each includes nonhidden vault files, including private material, and an integrity-checked SQLite journal copy. Store an independent off-device backup for disk failures. The local archive omits hidden vault settings, credentials, staged downloads and the rebuildable search cache.
+- OpenAI receives eligible source text and entity hints for synthesis. Configure `PRIVATE_FOLDERS` before use. Changing exclusions later cannot recall prior disclosures or remove previously generated content. Review older derived pages and backups separately.
 
 ### Recovery and upgrades
 

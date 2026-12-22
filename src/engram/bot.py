@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -66,6 +67,7 @@ from .pdf import extract_pdf_text
 from .relinker import relink_note
 from .retro import merge_duplicate_notes
 from .vault import (
+    SEARCH_EXCLUDES,
     VaultIndex,
     excluded,
     is_available,
@@ -74,6 +76,7 @@ from .vault import (
 )
 from .vision import ocr_image
 from .whisper import transcribe
+from .wiki import archive
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 DEFAULT_LOG_PATH = Path.home() / ".engram.log"
@@ -163,6 +166,7 @@ class _PendingCapture:
 class _AskThread:
     turns: list[tuple[str, str]]  # (question, answer) pairs in chronological order
     created_at: float = 0.0
+    sources: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -209,7 +213,7 @@ class BotState:
         embedder = OpenAIEmbedder(api_key=config.openai_api_key) if config.openai_api_key else None
         self.dirty: set[Path] = set()
         self.index_ready = asyncio.Event()
-        self.ignore_dirs = ("attachments", *config.private_folders)
+        self.ignore_dirs = (*SEARCH_EXCLUDES, *config.private_folders)
         self._semantic_index = SemanticIndex(
             config.base_dir,
             embedder,
@@ -333,6 +337,11 @@ class BotState:
     def permitted(self, path: Path) -> bool:
         return path.resolve().is_relative_to(self.config.base_dir.resolve()) and not excluded(
             path, self.config.base_dir, self.ignore_dirs
+        )
+
+    def capture_target(self, path: Path) -> bool:
+        return self.permitted(path) and not excluded(
+            path, self.config.base_dir, ("Synthesis", "Answers", *ENTITY_TYPE_FOLDERS.values())
         )
 
     def changed(self, path: Path) -> None:
@@ -737,6 +746,7 @@ async def _process_messages(
     review_pending = True
     candidate = None
     brief = False
+    fetched = {}
     if raw_text.strip() and not private:
         media = bool(photos or (extra_text and not messages))
         short_input = raw_text.replace("\n\n", " ") if media else raw_text
@@ -757,6 +767,7 @@ async def _process_messages(
         )
 
         async def enrich() -> tuple[Enrichment, Path | None]:
+            nonlocal fetched
             if brief and staged:
                 early = state.album_notes.pop(directory, None)
                 if early and early[0] == raw_text:
@@ -808,6 +819,15 @@ async def _process_messages(
     if missing_ocr:
         review_pending = True
 
+    root = state.config.base_dir
+    if not private and (root / "Raw/Notes").is_dir() and state.capture_target(root / folder):
+        originals = [*staged, *(pending_files or [])]
+        if state._pending_files_dir and extra_text and not originals:
+            document = state._pending_files_dir / token / f"{token}.txt"
+            if document.is_file():
+                originals.append(document)
+        await asyncio.to_thread(archive, root, token, raw_text, fetched, originals)
+
     if (
         not brief
         and not private
@@ -828,7 +848,7 @@ async def _process_messages(
             if (
                 not existing
                 and suggestion
-                and state.permitted(suggestion)
+                and state.capture_target(suggestion)
                 and is_available(suggestion)
             ):
                 if state.config.folder_first:
@@ -840,7 +860,7 @@ async def _process_messages(
         if (
             existing
             and not replace_path
-            and (not state.permitted(existing) or not is_available(existing))
+            and (not state.capture_target(existing) or not is_available(existing))
         ):
             existing = None
             review_pending = True
@@ -1526,6 +1546,50 @@ def _move_capture(state: BotState, path: Path, dest: Path, expected: bytes) -> P
     return moved
 
 
+async def save_answer(state: BotState, update: Update) -> None:
+    if not _is_authorized(state, update):
+        return
+    chat = update.effective_chat
+    reply = update.effective_message.reply_to_message
+    state._cleanup_ask_threads()
+    thread = state._ask_threads.get((chat.id, reply.message_id)) if reply else None
+    if not thread:
+        await chat.send_message("Reply to a recent /ask answer with /save.")
+        return
+    question, answer = thread.turns[-1]
+    citations = re.findall(r"\[\[([^\]\n]+)\]\]", answer)
+    valid = [
+        p.stem for p in thread.sources if state.permitted(p) and is_available(p)
+    ]
+    if (
+        not citations
+        or any(valid.count(ref) != 1 for ref in citations)
+        or re.search(r"!\[|<[^>]+>|\]\(|\x00", answer)
+    ):
+        await chat.send_message("Cannot save this answer. Check its citations and formatting.")
+        return
+    title = " ".join(re.sub(r"[\[\]<>]", "", question).split())
+    body = f"# {title}\n\n{answer}\n".replace("\u2014", "–").encode()
+    key = hashlib.sha256(body).hexdigest()[:16]
+    name = re.sub(r"[^\w -]", "", title)[:55].strip()
+    root = state.config.base_dir
+    path = root / "Answers" / f"Answer {name} {key}.md"
+    try:
+        async with state.writer:
+            if not state.permitted(path) or path.parent.is_symlink():
+                raise Conflict
+            old = read_current(path)
+            if old is None:
+                await asyncio.to_thread(atomic_write, path, body, None)
+            elif old != body:
+                raise Conflict
+            state.changed(path)
+    except (OSError, Conflict):
+        await chat.send_message("Could not save safely. Check the Answers folder.")
+        return
+    await chat.send_message(f"Saved [[{path.stem}]] in Answers.")
+
+
 def make_handlers(state: BotState):
     async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
@@ -1585,7 +1649,8 @@ def make_handlers(state: BotState):
             "Commands:\n"
             "• /search <query> — find notes by title/tag/body\n"
             "• /ask <question> — answer from your vault (reply to chain follow-ups)\n"
-            "• /inbox — list notes flagged for review\n"
+            "• /save – reply to a cited answer to save it in Answers\n"
+            "• /inbox – list notes flagged for review\n"
             "• /review — walk pending notes one at a time\n"
             "• /relink [folder] — refresh related-links (last note, or a whole folder)\n"
             "• /undo – reverse the last capture if unchanged\n"
@@ -1810,7 +1875,7 @@ def make_handlers(state: BotState):
                 answer_from_vault,
                 question,
                 state.config.base_dir,
-                state.anthropic,
+                state.capture_client,
                 prior_turns=prior_turns,
                 semantic_index=state._semantic_index,
             )
@@ -1833,7 +1898,9 @@ def make_handlers(state: BotState):
         new_turns = list(prior_turns or []) + [(question, result.answer)]
         if len(new_turns) > ASK_THREAD_MAX_TURNS:
             new_turns = new_turns[-ASK_THREAD_MAX_TURNS:]
-        state._ask_threads[(chat_id, sent_id)] = _AskThread(turns=new_turns, created_at=time.time())
+        state._ask_threads[(chat_id, sent_id)] = _AskThread(
+            turns=new_turns, created_at=time.time(), sources=[hit.path for hit in result.sources]
+        )
 
     async def on_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
@@ -2039,11 +2106,11 @@ def make_handlers(state: BotState):
         if (
             ".." in Path(target_arg).parts
             or not folder_dir.is_dir()
-            or not state.permitted(folder_dir)
+            or not state.capture_target(folder_dir)
         ):
             await update.effective_chat.send_message(f"Folder not found: {target_arg}")
             return
-        notes = [p for p in folder_dir.glob("*.md") if is_available(p)]
+        notes = [p for p in folder_dir.glob("*.md") if state.capture_target(p) and is_available(p)]
         if not notes:
             await update.effective_chat.send_message(f"No notes in {target_arg}.")
             return
@@ -2136,7 +2203,7 @@ def make_handlers(state: BotState):
 
 def _vault_note_paths(base_dir: Path) -> list[Path]:
     """All capture notes, excluding attachments and the entity (wiki) folders."""
-    skip = {"attachments", *ENTITY_TYPE_FOLDERS.values()}
+    skip = {*SEARCH_EXCLUDES, "Synthesis", "Answers", *ENTITY_TYPE_FOLDERS.values()}
     out: list[Path] = []
     for p in base_dir.rglob("*.md"):
         if any(part in skip for part in p.relative_to(base_dir).parts):
@@ -2230,7 +2297,11 @@ def main() -> None:
         on_capture_action,
     ) = make_handlers(state)
 
+    async def on_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await save_answer(state, update)
+
     app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CommandHandler("save", on_save))
     app.add_handler(CommandHandler("refresh", on_refresh))
     app.add_handler(CommandHandler("redo", on_redo))
     app.add_handler(CommandHandler("search", on_search))

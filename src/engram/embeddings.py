@@ -14,6 +14,7 @@ import numpy as np
 from .config import EMBEDDING_DIM, EMBEDDING_MODEL
 from .vault import (
     FRONTMATTER_RE,
+    SEARCH_EXCLUDES,
     SNIPPET_WINDOW,
     SearchHit,
     _extract_tags,
@@ -21,6 +22,7 @@ from .vault import (
     excluded,
     is_available,
     search_vault,
+    synthesis_text,
 )
 
 log = logging.getLogger(__name__)
@@ -28,7 +30,7 @@ log = logging.getLogger(__name__)
 DB_RELATIVE_PATH = Path(".tg-obsidian-bot") / "embeddings.db"
 EMBED_BATCH_SIZE = 64
 SURFACE_MAX_CHARS = 2000
-IGNORE_DIRS = ("attachments",)
+IGNORE_DIRS = SEARCH_EXCLUDES
 
 
 class Embedder(Protocol):
@@ -63,7 +65,19 @@ def _surface_text(path: Path) -> str:
         return path.stem
     fm = FRONTMATTER_RE.match(text)
     body = text[fm.end() :] if fm else text
-    paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()][:2]
+    fields = fm.group(1).splitlines() if fm else []
+    if "source: telegram" in fields:
+        paragraphs = [
+            line
+            for line in body.splitlines()
+            if not line.startswith(("# ", "> Source:", "![[", "*Related:", "---"))
+        ]
+    elif any(line.startswith("entity-type:") for line in fields):
+        paragraphs = [body.partition("## Mentioned in")[0].strip()]
+    elif path.parent.name == "Synthesis":
+        paragraphs = [synthesis_text(body)]
+    else:
+        paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()][:2]
     tags = _extract_tags(text)
     parts: list[str] = [path.stem]
     if tags:
@@ -101,8 +115,8 @@ class NearestHit:
 class SemanticIndex:
     """Per-note vector store backed by SQLite, with cosine nearest-neighbour search.
 
-    Embeds `title + tags + first 2 paragraphs` per note. Caches by (mtime, content hash)
-    so unchanged notes are not re-embedded across runs.
+    Embeds titles, tags and note content, skipping boilerplate on structured pages.
+    The first scan checks cached text hashes before trusting file timestamps.
     """
 
     def __init__(
@@ -192,12 +206,13 @@ class SemanticIndex:
                 row = conn.execute(
                     "SELECT mtime,text_hash,dim FROM embeddings WHERE path=?", (rel,)
                 ).fetchone()
-                if row and row[0] == stamp and row[2] == self.embedder.dim:
+                if self._loaded and row and row[0] == stamp and row[2] == self.embedder.dim:
                     continue
                 text = _surface_text(path)
                 digest = _hash(text)
                 if row and row[1] == digest and row[2] == self.embedder.dim:
-                    conn.execute("UPDATE embeddings SET mtime=? WHERE path=?", (stamp, rel))
+                    if row[0] != stamp:
+                        conn.execute("UPDATE embeddings SET mtime=? WHERE path=?", (stamp, rel))
                     continue
                 changed.append((rel, stamp, digest, text))
             if full:

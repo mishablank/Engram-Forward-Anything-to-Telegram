@@ -37,6 +37,19 @@ def test_search_snippet_contains_query(tmp_path: Path) -> None:
     assert hits and "needle" in hits[0].snippet.lower()
 
 
+def test_overviews_do_not_outrank_their_sources_by_repeating_citations(tmp_path: Path) -> None:
+    _write(tmp_path / "AI/Report.md", "A telescope uses a mirror in Atacama.")
+    _write(
+        tmp_path / "Synthesis/AI overview.md",
+        "# AI overview\n\nThis is an optics comparison.\n\n> [!quote]- Evidence\n"
+        + "> - [[Report]] · telescope mirror Atacama\n" * 30
+        + "\n## Reading list (1)\n- [[Atacama telescope]]\n",
+    )
+    _write(tmp_path / "Other/Repetition.md", "a " * 100)
+    assert search_vault(tmp_path, "A telescope, mirror in Atacama?")[0].title == "Report"
+    assert search_vault(tmp_path, "optics")[0].title == "AI overview"
+
+
 def test_search_categorizes_by_subfolder(tmp_path: Path) -> None:
     _write(tmp_path / "AI" / "n.md", "alpha beta gamma\n")
     _write(tmp_path / "n2.md", "alpha\n")
