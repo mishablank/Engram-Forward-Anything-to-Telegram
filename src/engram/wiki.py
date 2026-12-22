@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from openai import OpenAI, OpenAIError
 
-from .config import load_config
+from .config import Config, load_config
 from .entities import _read_observations
 from .journal import Conflict, atomic_write, read_current
 from .note_writer import RELATED_BLOCK_RE
@@ -318,6 +319,7 @@ def maintain(
     *,
     failed_jobs: int = 0,
     retry_delay: int = 0,
+    on_publish: Callable[[Path], None] | None = None,
 ) -> dict:
     if not root.is_dir() or root.is_symlink():
         raise Conflict
@@ -379,7 +381,8 @@ def maintain(
         if path.parts[0] == "Synthesis" and _MARK.search(notes[path].encode()):
             topics.setdefault(path, None)
     changed, issues, conflicts = [], [], []
-    for dest, topic in sorted(topics.items()):
+    # Publish specific topics before the larger folder overviews.
+    for dest, topic in sorted(topics.items(), key=lambda pair: (pair[0] == pair[1], pair[0])):
         refs = groups.get(topic, set())
         if len(refs) < 2 and dest not in derived:
             continue
@@ -420,6 +423,8 @@ def maintain(
                 if _write(target, old, text, fingerprint):
                     notes[dest] = target.read_text()
                     changed.append(_link(dest))
+                    if on_publish is not None:
+                        on_publish(target)
         except Conflict:
             issues.append(
                 f"{_link(dest)} was edited or a source changed. Review before refreshing."
@@ -536,27 +541,48 @@ def backup(root: Path, state: Path) -> Path:
     return target
 
 
-def main() -> None:
-    os.umask(0o077)
-    config = load_config()
+def initialized(root: Path) -> bool:
+    """Only a previously initialized, managed wiki opts in to background work."""
+    try:
+        return (root / "Raw/Notes").is_dir() and bool(
+            _managed(_checked(root, root / "index.md"))[1]
+        )
+    except (Conflict, OSError):
+        return False
+
+
+def run_maintenance(
+    config: Config, state: Path, *, on_publish: Callable[[Path], None] | None = None
+) -> dict:
     if config.capture_provider != "openai":
         raise RuntimeError("Wiki synthesis requires the OpenAI provider")
-    state = Path(os.environ.get("ENGRAM_STATE_DIR", Path.home() / ".engram")).expanduser()
     journal = _checked(state, state / "captures.sqlite3")
     with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("SELECT vault FROM identity").fetchone() != (str(config.base_dir.resolve()),):
             raise Conflict
         failed = db.execute("SELECT count(*) FROM jobs WHERE status='failed'").fetchone()[0]
-    with OpenAI(api_key=config.openai_api_key, timeout=45, max_retries=1) as client:
-        result = maintain(
-            config.base_dir,
-            client,
-            config.private_folders,
-            failed_jobs=failed,
-            retry_delay=6 * 3600,
-        )
-    if result.get("notes"):
-        backup(config.base_dir, state)
+    # Serialize manual and automatic runs without locking the capture journal.
+    with closing(sqlite3.connect(_checked(state, state / "wiki-lock.sqlite3"))) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        with OpenAI(api_key=config.openai_api_key, timeout=45, max_retries=1) as client:
+            result = maintain(
+                config.base_dir,
+                client,
+                config.private_folders,
+                failed_jobs=failed,
+                retry_delay=6 * 3600,
+                on_publish=on_publish,
+            )
+        if result.get("notes"):
+            backup(config.base_dir, state)
+    return result
+
+
+def main() -> None:
+    os.umask(0o077)
+    config = load_config()
+    state = Path(os.environ.get("ENGRAM_STATE_DIR", Path.home() / ".engram")).expanduser()
+    result = run_maintenance(config, state)
     print(datetime.now().astimezone().isoformat(timespec="seconds"), json.dumps(result))
     if result["unavailable"] or result["failures"]:
         raise SystemExit(1)

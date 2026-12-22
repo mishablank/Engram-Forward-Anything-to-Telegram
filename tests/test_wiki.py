@@ -1,5 +1,7 @@
+import asyncio
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -14,6 +16,7 @@ from engram.linker import answer_from_vault
 from engram.vault import scan_vault
 from tests.test_bot import _fake_message, _fake_update
 from tests.test_capture_queue import make_state
+from tests.test_embeddings import StubEmbedder
 from tests.test_openai_capture import reply
 
 
@@ -76,6 +79,166 @@ def test_maintenance_idempotent_cited_and_nondestructive(tmp_path: Path, monkeyp
     wiki.maintain(tmp_path, MagicMock())
     assert dest.read_text().endswith("My own edits.")
     assert "edited" in (tmp_path / "Maintenance/Health.md").read_text().lower()
+
+
+def test_publish_topic_before_overview_and_only_after_safe_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    example(tmp_path)
+    put(tmp_path / "AI/Third.md", "Not about Orchid.")
+    published = []
+
+    def publish(path: Path) -> None:
+        assert path.exists() and wiki._managed(path)[1]
+        published.append(path.name)
+
+    gen = MagicMock(side_effect=[json.dumps(response()), '{"supported":[1]}'] * 2)
+    monkeypatch.setattr(wiki, "complete", gen)
+    for _ in range(2):
+        wiki.maintain(tmp_path, MagicMock(), on_publish=publish)
+    assert published == ["Orchid synthesis.md", "AI overview.md"]
+    assert gen.call_count == 4
+
+
+async def until(predicate) -> None:
+    async with asyncio.timeout(5):
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+
+async def test_live_wiki_indexes_before_run_finishes_and_coalesces_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    root = state.config.base_dir
+    state._semantic_index.embedder = StubEmbedder()
+    state.capture_client = MagicMock(spec=OpenAI)
+    state.config.capture_provider = "openai"
+    put(root / "AI/Origin.md", "Initial text.")
+    wiki.maintain(root, MagicMock())
+    page = root / "Synthesis/Example synthesis.md"
+    held = threading.Event()
+    runs = []
+
+    def scan(*args, on_publish, **kwargs):
+        runs.append(1)
+        if len(runs) == 1:
+            put(page, "Generated claim.")
+            on_publish(page)
+            held.wait(5)
+        return {"unavailable": 0, "written": 1, "failures": 0}
+
+    monkeypatch.setattr(wiki, "run_maintenance", scan)
+    monkeypatch.setattr(bot, "extract_entities", lambda *_: [])
+    monkeypatch.setattr(bot, "find_semantic_duplicate", lambda *_: None)
+    monkeypatch.setattr(
+        bot,
+        "enrich_note",
+        lambda *a, **kw: bot.Enrichment(
+            "New observation", "", [], [], folder="AI", confidence="high"
+        ),
+    )
+    try:
+        await bot.start_workers(state, MagicMock())
+        await until(lambda: page in state._semantic_index._paths)
+        assert page.stem in state.vault_index().titles
+        assert not held.is_set()
+        async with asyncio.timeout(1):
+            capture, _ = await bot._process_messages(state, [_fake_message("New fact.")])
+            await state.entities.join()
+            await until(lambda: capture in state._semantic_index._paths)
+        assert "New fact." in capture.read_text()
+        assert state.wiki_ready.is_set()
+        async with asyncio.timeout(1), state.writer:
+            for i in range(4):
+                state.changed(put(root / f"AI/Change {i}.md", "changed"))
+        held.set()
+        await until(lambda: len(runs) == 2)
+        await asyncio.sleep(0.4)
+        assert len(runs) == 2
+        assert not state.wiki_ready.is_set()
+    finally:
+        held.set()
+        await bot.stop_workers(state)
+
+
+async def test_wiki_event_on_entity_completion_including_empty_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    path = put(state.config.base_dir / "AI/Fact.md", "Fact.")
+    monkeypatch.setattr(bot, "extract_entities", lambda *_: [])
+    monkeypatch.setattr(state.journal, "operation", lambda token: {"status": "saved"})
+    task = asyncio.create_task(bot._wiki_worker(state))
+    try:
+        state.entities.put_nowait((path, "op", "Fact."))
+        await asyncio.wait_for(state.entities.join(), timeout=2)
+        assert state.wiki_ready.is_set()
+        state.wiki_ready.clear()
+        state.changed(put(state.config.base_dir / "Raw/Hidden.md", "untrusted"))
+        state.changed(put(state.config.base_dir / "Synthesis/Generated.md", "generated"))
+        assert not state.wiki_ready.is_set()
+        state.changed(put(state.config.base_dir / "Answers/Selected.md", "user selected"))
+        assert state.wiki_ready.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_wiki_timer_recovers_missed_events_and_transient_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    monkeypatch.setattr(bot, "VAULT_REFRESH_SECONDS", 0.05)
+    calls = MagicMock(side_effect=[OSError(), {"written": 0, "failures": 0, "unavailable": 0}])
+    monkeypatch.setattr(wiki, "run_maintenance", calls)
+    task = asyncio.create_task(bot._synthesis_worker(state))
+    try:
+        await until(lambda: calls.call_count >= 2)
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_automation_requires_a_managed_vault_and_preserves_manual_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    root = state.config.base_dir
+    put(root / "AI/Case.md", "Case study")
+    assert not wiki.initialized(root)
+    monkeypatch.setattr(wiki, "OpenAI", MagicMock())
+    state.config.capture_provider = "openai"
+    stats = wiki.run_maintenance(state.config, tmp_path / "state")
+    assert stats["written"] == 0 and wiki.initialized(root)
+    assert len(list((tmp_path / "state/wiki-backups").glob("*.zip"))) == 1
+    put(root / "index.md", "Manual page.")
+    assert not wiki.initialized(root)
+    with pytest.raises(Conflict):
+        wiki.run_maintenance(state.config, tmp_path / "state")
+    assert (root / "index.md").read_text() == "Manual page."
+
+
+def test_manual_and_event_driven_work_serialize_without_locking_captures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = make_state(tmp_path, monkeypatch)
+    state.config.capture_provider = "openai"
+    monkeypatch.setattr(wiki, "OpenAI", MagicMock())
+
+    def inspect_lock(*args, **kwargs):
+        with (
+            sqlite3.connect(tmp_path / "state/wiki-lock.sqlite3", timeout=0) as db,
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+        ):
+            db.execute("BEGIN IMMEDIATE")
+        with state.journal.db:
+            state.journal.db.execute("BEGIN IMMEDIATE")
+        return {"written": 0}
+
+    monkeypatch.setattr(wiki, "maintain", inspect_lock)
+    wiki.run_maintenance(state.config, tmp_path / "state")
 
 
 @pytest.mark.parametrize(

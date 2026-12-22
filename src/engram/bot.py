@@ -33,7 +33,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from . import gitsafe, pending_store
+from . import gitsafe, pending_store, wiki
 from .config import (
     DEFAULT_CATEGORY,
     ENTITY_TYPE_FOLDERS,
@@ -76,7 +76,6 @@ from .vault import (
 )
 from .vision import ocr_image
 from .whisper import transcribe
-from .wiki import archive
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 DEFAULT_LOG_PATH = Path.home() / ".engram.log"
@@ -213,6 +212,7 @@ class BotState:
         embedder = OpenAIEmbedder(api_key=config.openai_api_key) if config.openai_api_key else None
         self.dirty: set[Path] = set()
         self.index_ready = asyncio.Event()
+        self.wiki_ready = asyncio.Event()
         self.ignore_dirs = (*SEARCH_EXCLUDES, *config.private_folders)
         self._semantic_index = SemanticIndex(
             config.base_dir,
@@ -344,13 +344,15 @@ class BotState:
             path, self.config.base_dir, ("Synthesis", "Answers", *ENTITY_TYPE_FOLDERS.values())
         )
 
-    def changed(self, path: Path) -> None:
+    def changed(self, path: Path, *, await_entities: bool = False) -> None:
         if not self.permitted(path):
             return
         self._vault_index.update(path)
         if self._semantic_index.enabled:
             self.dirty.add(path)
             self.index_ready.set()
+        if not await_entities and path.relative_to(self.config.base_dir).parts[0] != "Synthesis":
+            self.wiki_ready.set()
 
     def refresh_vault(self) -> None:
         log.info("Scanning vault: %s", self.config.base_dir)
@@ -826,7 +828,7 @@ async def _process_messages(
             document = state._pending_files_dir / token / f"{token}.txt"
             if document.is_file():
                 originals.append(document)
-        await asyncio.to_thread(archive, root, token, raw_text, fetched, originals)
+        await asyncio.to_thread(wiki.archive, root, token, raw_text, fetched, originals)
 
     if (
         not brief
@@ -912,10 +914,11 @@ async def _process_messages(
             state.journal.save(token, chat_id, path, None, content.encode(), raw_text, failed)
             operation = " (review)"
         state._last_capture[chat_id] = path
-        state.changed(path)
+        extract = bool(state.workers and not failed and body_text.strip() and state.permitted(path))
+        state.changed(path, await_entities=extract)
         if temporary:
             temporary.cleanup()
-        if state.workers and not failed and body_text.strip() and state.permitted(path):
+        if extract:
             state.entities.put_nowait((path, token, body_text))
         if missing_ocr:
             operation += f" ({missing_ocr}/{len(staged)} without OCR text)"
@@ -1407,11 +1410,42 @@ async def _wiki_worker(state: BotState) -> None:
                     written = await asyncio.to_thread(
                         upsert_entity_page, state.config.base_dir, entity, path.stem
                     )
-                    state.changed(written)
+                    state.changed(written, await_entities=True)
         except Exception:
             log.exception("Entity update failed")
         finally:
             state.entities.task_done()
+            state.wiki_ready.set()
+
+
+async def _synthesis_worker(state: BotState) -> None:
+    loop = asyncio.get_running_loop()
+
+    def publish(path: Path) -> None:
+        loop.call_soon_threadsafe(state.changed, path)
+
+    while True:
+        try:
+            async with asyncio.timeout(VAULT_REFRESH_SECONDS):
+                await state.wiki_ready.wait()
+        except TimeoutError:
+            pass
+        # Clear before starting so events during a slow pass request another one.
+        state.wiki_ready.clear()
+        started = time.monotonic()
+        try:
+            stats = await asyncio.to_thread(
+                wiki.run_maintenance, state.config, state._state_dir, on_publish=publish
+            )
+            log.info(
+                "Wiki completed in %.3fs: %d published, %d failed, %d unavailable",
+                time.monotonic() - started,
+                stats["written"],
+                stats["failures"],
+                stats["unavailable"],
+            )
+        except Exception:
+            log.exception("Background wiki maintenance failed")
 
 
 async def _index_worker(state: BotState) -> None:
@@ -1432,7 +1466,8 @@ async def _index_worker(state: BotState) -> None:
                     await state.index_ready.wait()
             except TimeoutError:
                 continue
-            await asyncio.sleep(0.1)
+            # Drain changes already queued in this event-loop turn without a fixed delay.
+            await asyncio.sleep(0)
             state.index_ready.clear()
             paths, state.dirty = state.dirty, set()
             if paths:
@@ -1461,6 +1496,13 @@ async def start_workers(state: BotState, tg: Bot) -> None:
             asyncio.create_task(_wiki_worker(state)),
         ]
     )
+    if (
+        state._state_dir is not None
+        and state.config.capture_provider == "openai"
+        and wiki.initialized(state.config.base_dir)
+    ):
+        state.wiki_ready.set()
+        state.workers.append(asyncio.create_task(_synthesis_worker(state)))
 
 
 async def stop_workers(state: BotState) -> None:
