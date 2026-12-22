@@ -230,6 +230,34 @@ def test_hybrid_search_falls_back_to_bm25_when_no_semantic(tmp_path: Path) -> No
     assert [h.title for h in hits] == ["alpha"]
 
 
+def test_named_note_survives_repeated_saved_questions(tmp_path: Path) -> None:
+    from engram.embeddings import hybrid_search
+
+    question = "How many documents did keyword and hybrid search retrieve?"
+    page = tmp_path / "Synthesis/Orchid synthesis.md"
+    _write(page, "Retrieval improved from 41 to 47.")
+    distractors = []
+    for i in range(12):
+        path = tmp_path / f"Answers/Answer trial {i} synthesis {question[:-1]}.md"
+        _write(path, f"Trial {i} synthesis: {question}")
+        distractors.append(SimpleNamespace(path=path))
+    index = SimpleNamespace(enabled=True, nearest=lambda query, k: distractors[:k])
+    for query in (f"Orchid synthesis: {question}", f"{question} See [[Orchid synthesis]]"):
+        for semantic in (None, index):
+            hits = hybrid_search(tmp_path, query, k=2, semantic_index=semantic)
+            assert hits[0].path == page
+            assert len(hits) == 2
+
+
+def test_named_note_respects_exclusions(tmp_path: Path) -> None:
+    from engram.embeddings import hybrid_search
+
+    _write(tmp_path / "Raw/Orchid synthesis.md", "excluded")
+    _write(tmp_path / "Projects/Orchid.md", "permitted")
+    hits = hybrid_search(tmp_path, "See [[Raw/Orchid synthesis|Orchid]] about Orchid", k=5)
+    assert [h.title for h in hits] == ["Orchid"]
+
+
 def test_hybrid_search_merges_bm25_and_semantic(tmp_path: Path) -> None:
     from engram.embeddings import hybrid_search
 

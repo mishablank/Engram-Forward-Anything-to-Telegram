@@ -261,6 +261,15 @@ def _make_snippet(body: str, terms: list[str]) -> str:
     return f"{prefix}{snippet}{suffix}"
 
 
+def named_titles(query: str) -> set[str]:
+    """Recognize whole titles, 'Title: question' and explicit Obsidian links."""
+    text = query.strip().lower()
+    titles = {text, text.partition(":")[0].strip()}
+    for link in re.findall(r"\[\[([^\[\]\n]+)\]\]", text):
+        titles.add(link.split("|")[0].split("#")[0].rsplit("/", 1)[-1].strip())
+    return titles - {""}
+
+
 def search_vault(
     root: Path,
     query: str,
@@ -273,6 +282,7 @@ def search_vault(
         terms = [word for word in terms if len(word) > 1] or terms
     if not terms:
         return []
+    named = named_titles(query)
     hits: list[SearchHit] = []
     for path in root.rglob("*.md"):
         if excluded(path, root, ignore_dirs):
@@ -294,7 +304,7 @@ def search_vault(
             body = synthesis_text(body)
         body_lower = body.lower()
         tags_in_note = set(_extract_tags(text))
-        score = 20 if title_lower == query.strip().lower() else 0
+        score = 20 if title_lower in named else 0
         for t in terms:
             if t in title_lower:
                 score += 10
@@ -315,7 +325,7 @@ def search_vault(
                 category=category,
             )
         )
-    hits.sort(key=lambda h: (-h.score, h.title.lower()))
+    hits.sort(key=lambda h: (h.title.lower() not in named, -h.score, h.title.lower()))
     return hits[:k]
 
 

@@ -21,6 +21,7 @@ from .vault import (
     _strip_frontmatter,
     excluded,
     is_available,
+    named_titles,
     search_vault,
     synthesis_text,
 )
@@ -358,7 +359,8 @@ def hybrid_search(
     for rank, hit in enumerate(semantic):
         scores[hit.path] = scores.get(hit.path, 0.0) + 1.0 / (RRF_K + rank)
 
-    ordered = sorted(scores.items(), key=lambda x: -x[1])[:k]
+    named = named_titles(query)
+    ordered = sorted(scores.items(), key=lambda x: (x[0].stem.lower() not in named, -x[1]))[:k]
     hits: list[SearchHit] = []
     for path, fused in ordered:
         existing = bm25_lookup.get(path)
