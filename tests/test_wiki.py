@@ -81,6 +81,37 @@ def test_maintenance_idempotent_cited_and_nondestructive(tmp_path: Path, monkeyp
     assert "edited" in (tmp_path / "Maintenance/Health.md").read_text().lower()
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_repeated_intro_alone_cannot_replace_a_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovers: bool
+) -> None:
+    a, b, _ = example(tmp_path)
+    for path in (a, b):
+        path.write_text("Orchid is a pilot.\n" + path.read_text())
+    weak = response()
+    weak["claims"][0].update(text="Both describe Orchid as a pilot.", conflict=False)
+    comparison = response()
+    for item in comparison["claims"][0]["evidence"]:
+        item["passage"] = 2
+    generate = MagicMock(
+        side_effect=[
+            json.dumps(weak), '{"supported":[1]}',
+            json.dumps(comparison if recovers else weak), '{"supported":[1]}',
+        ]
+    )
+    monkeypatch.setattr(wiki, "complete", generate)
+    published = []
+    stats = wiki.maintain(tmp_path, MagicMock(), on_publish=published.append)
+    assert generate.call_count == 4
+    assert stats["failures"] == int(not recovers)
+    if recovers:
+        page, = published
+        assert "March to May" in page.read_text()
+    else:
+        assert not published
+        assert "Retry pending" in (tmp_path / "Maintenance/Health.md").read_text()
+
+
 def test_publish_topic_before_overview_and_only_after_safe_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -177,12 +177,20 @@ def _synthesize(
     inputs: dict[Path, str],
     context: dict[Path, dict[str, str]],
     entity_paths: dict[str, Path],
+    *,
+    retry: bool = False,
 ) -> str:
     paths = list(inputs)
     sources = [
         {"id": i, "title": p.stem, "passages": _passages(inputs[p])} for i, p in enumerate(paths, 1)
     ]
     system = _SYSTEM
+    if retry:
+        system += (
+            " The previous review retained only an identical passage repeated across notes. "
+            "Compare distinct details from the sources. Preserve exact measurements and methods "
+            "when present. State what each note reports without inferring causes."
+        )
     if context:
         system += (
             " This is a folder overview. Identify the strongest recurring themes and differences. "
@@ -226,11 +234,13 @@ def _synthesize(
         )
     )
     used = set()
+    quoted = set()
     claims, conflicts = [], []
     for i, (text, conflict, evidence) in enumerate(candidates, 1):
         if i not in verdict["supported"]:
             continue
         used.update(p for p, _ in evidence)
+        quoted.update(quote for _, quote in evidence)
         lines = [f"{text}\n", f"> [!quote]- Evidence from {len({p for p, _ in evidence})} notes"]
         for p, quote in evidence:
             safe = re.sub(r"([\[\]<>])", r"\\\1", quote)
@@ -239,6 +249,14 @@ def _synthesize(
         (conflicts if conflict else claims).extend(lines)
     if len(used) < 2:
         raise ValueError("Insufficient support")
+    if len(quoted) == 1 and any(
+        passage.replace("\u2014", "–") not in quoted
+        for source in sources
+        for passage in source["passages"].values()
+    ):
+        if retry:
+            raise ValueError("Only repeated evidence survived review")
+        return _synthesize(client, topic, inputs, context, entity_paths, retry=True)
     if context:
         sections = [f"# {topic.stem}\n{len(used)} cited notes from {len(paths)} sources."]
     else:
