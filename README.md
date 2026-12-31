@@ -73,7 +73,35 @@ cp .env.example .env
 uv run python -m engram.bot
 ```
 
-### One-click deploy (Railway)
+### Always-on Engram with a Mac iCloud bridge
+
+Run the bot on one persistent Linux host. Keep the Mac signed in to iCloud with the Obsidian vault marked **Keep Downloaded**. The cloud worker stores new captures, answers questions and maintains its replica even while the Mac is asleep. On wake, the Mac initiates bidirectional SSH sync using Unison. Other Apple devices receive the new files through iCloud. A Telegram receipt means the server recorded a message. A saved reply means it wrote the note on the server. Device delivery can lag while the bridge is offline.
+
+**Before moving**
+
+- Back up the vault, journal, staged files and settings. Run `python -m engram.cloud check` from the configured installation. Resolve waiting, failed or incomplete captures before proceeding. [Telegram retains uncollected updates for up to 24 hours](https://core.telegram.org/bots/api#getting-updates).
+- Provision a dedicated unprivileged `engram` user with a private home under `/var/lib/engram`. Use encrypted persistent storage, separate backups and matching Python dependencies on both sides. Install the runtime at `/opt/engram/venv` and the checked-out application under `/opt/engram/current`. Keep credentials in a root-only `/etc/engram/bot.env`, outside the synced tree. Preserve the bot ID, allowlist, folder policy, exclusions and providers. Keep any local `.env` out of the release.
+- Install compatible Unison versions on each host. Put the Linux executable at `/opt/engram/unison` and [the wrapper](deploy/unison-server) at `/opt/engram/unison-server`. Configure a private SSH profile on the Mac with alias `engram-cloud`, strict host key verification, batch mode, timeouts and keepalives. The profile must work unattended and support `sudo -n -Hu engram /opt/engram/unison-server`. Use an existing authenticated tunnel such as Google IAP. No new public port is required.
+
+**One-time cutover**
+
+1. Pause editing and drain the existing bot. Disable its automatic restart and stop its poller. Keep the original configuration pointing at the source. Run `python -m engram.cloud export /absolute/private/handoff`. This bundle contains plaintext history and embeddings. Keep it off synced storage and transfer it through a trusted encrypted channel.
+2. Seed `/var/lib/engram/2brain` with the nonhidden vault files, including the raw JSON archive and media, preserving exact contents and paths. Leave `/var/lib/engram/state` absent. Hidden settings, Git metadata and the source state directory stay on the Mac.
+3. Load the destination configuration and paths from the [service unit](deploy/engram.service). Run `python -m engram.cloud restore /absolute/private/handoff` as the service user. Restore verifies the replica, settings and database copies and rebinds the copied journal. Existing destinations are refused.
+4. On the Mac, run the bridge once with the same values intended for the launch agent. Verify exit code 0 and inspect both replicas before starting Telegram polling.
+
+```sh
+python -B -m engram.bridge --vault "$BASE_DIR" --state "$HOME/.engram/bridge" \
+  --ssh-config "$HOME/.engram/ssh_config" --unison "$(command -v unison)" --once
+```
+
+5. Start the same command without `--once` in a KeepAlive LaunchAgent, using absolute paths and a PATH that includes any SSH proxy. Enable the Linux service at boot. The worker lock protects a single state directory. It cannot detect another machine polling the same bot.
+
+The bridge checks the local vault before each pass. It retries every 30 seconds after errors and otherwise waits 15 seconds between passes. Check `status.json` in the bridge state directory for the latest finish time and exit code. Review `last-error.txt` after a nonzero result. Simultaneous edits require manual resolution. Unison keeps three prior versions centrally, outside the synced tree. Normal deletions propagate. Retain independent backups.
+
+Verify with a new Telegram URL while the Mac is asleep, check the server receipt and saved reply, then wake the Mac and check the note, search and the bridge status. For rollback, stop cloud polling first. After new work has been accepted, drain and export the latest journal and sync current files back before restoring to a fresh state directory. Starting the stale journal risks duplicate processing.
+
+### Railway for a new bot
 
 Click the **Deploy on Railway** button above. Railway will build the project, prompt you for the env vars below, and run `uv run python -m engram.bot` as a long-lived process.
 

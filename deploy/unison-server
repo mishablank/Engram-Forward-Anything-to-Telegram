@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /var/lib/engram
+test -d 2brain/Raw/Notes
+test -s 2brain/index.md
+test -f state/cloud-ready.json
+export UNISONLOCALHOSTNAME=engram-cloud
+exec /opt/engram/unison "$@"

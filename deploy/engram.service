@@ -1,0 +1,44 @@
+[Unit]
+Description=Engram single Telegram worker
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/engram
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=engram
+Group=engram
+UMask=0077
+WorkingDirectory=/opt/engram/current
+EnvironmentFile=/etc/engram/bot.env
+Environment=HOME=/var/lib/engram
+Environment=PYTHONPATH=/opt/engram/current/src
+Environment=BASE_DIR=/var/lib/engram/2brain
+Environment=ENGRAM_STATE_DIR=/var/lib/engram/state
+Environment=LOG_FILE=/var/lib/engram/state/engram.log
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+ExecStart=/opt/engram/venv/bin/python -B -m engram.cloud run
+Restart=always
+RestartSec=8
+TimeoutStopSec=90
+MemoryHigh=210M
+MemoryMax=272M
+CPUQuota=20%
+CPUWeight=20
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/engram/2brain /var/lib/engram/state
+
+[Install]
+WantedBy=multi-user.target

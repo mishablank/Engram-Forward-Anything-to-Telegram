@@ -1,0 +1,141 @@
+"""Synchronize a downloaded iCloud vault with the already seeded cloud replica."""
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import time
+from pathlib import Path
+
+from .vault import is_available
+
+
+def _check_local(root: Path) -> None:
+    if (
+        root.is_symlink()
+        or not (root / "index.md").is_file()
+        or not (root / "Raw/Notes").is_dir()
+    ):
+        raise ValueError("Missing local replica")
+    folders = [root]
+    while folders:
+        for path in folders.pop().iterdir():
+            if path.name.endswith(".icloud"):
+                raise ValueError("Download the iCloud vault before syncing")
+            if path.name.startswith("."):
+                continue
+            if path.is_symlink() or not is_available(path):
+                raise ValueError("Incomplete local replica")
+            if path.is_dir():
+                folders.append(path)
+
+
+def sync(
+    root: Path, remote: str, state: Path, unison: str, profile: Path | None = None
+) -> int:
+    _check_local(root)
+    if state.is_symlink() or state.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Bridge state must be outside the vault")
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # No winner is chosen for concurrent edits. Conflicts require manual resolution.
+    args = [
+        unison,
+        str(root),
+        remote,
+        "-batch",
+        "-silent",
+        "-log=false",
+        "-ignore",
+        "Name .*",
+        "-links",
+        "false",
+        "-rsrc",
+        "false",
+        "-perms",
+        "0",
+        "-dontchmod",
+        "-backup",
+        "Name *",
+        "-backuploc",
+        "central",
+        "-maxbackups",
+        "3",
+        "-confirmbigdel",
+        "-fastcheck",
+        "false",
+    ]
+    if profile is not None:
+        args.extend(
+            [
+                "-sshcmd",
+                "/usr/bin/ssh",
+                "-sshargs",
+                shlex.join(["-F", str(profile)]),
+                "-servercmd",
+                "sudo -n -Hu engram /opt/engram/unison-server",
+            ]
+        )
+    env = {
+        k: os.environ[k]
+        for k in ("HOME", "USER", "PATH", "LANG", "TMPDIR")
+        if k in os.environ
+    }
+    env.update(
+        UNISON=str(state),
+        UNISONLOCALHOSTNAME="engram-mac",
+        CLOUDSDK_CORE_DISABLE_PROMPTS="true",
+        CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true",
+    )
+    result = subprocess.run(
+        args,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=180,
+        check=False,
+    )
+    if result.returncode:
+        (state / "last-error.txt").write_bytes(result.stdout[-8192:])
+    return result.returncode
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vault", type=Path, required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--ssh-config", type=Path, required=True)
+    parser.add_argument("--unison", required=True)
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+    state = args.state
+    if (
+        not state.is_absolute()
+        or state.is_symlink()
+        or state.resolve().is_relative_to(args.vault.resolve())
+    ):
+        parser.error("Use a private, absolute state directory outside the vault")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    while True:
+        try:
+            code = sync(
+                args.vault,
+                "ssh://engram-cloud//var/lib/engram/2brain",
+                state,
+                args.unison,
+                args.ssh_config,
+            )
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            code = 3
+            (state / "last-error.txt").write_text(type(exc).__name__)
+        tmp = state / "status.tmp"
+        tmp.write_text(json.dumps({"finished": time.time(), "exit": code}))
+        tmp.replace(state / "status.json")
+        if args.once:
+            raise SystemExit(code)
+        time.sleep(15 if code == 0 else 30)
+
+
+if __name__ == "__main__":
+    main()

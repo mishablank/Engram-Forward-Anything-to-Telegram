@@ -1,0 +1,91 @@
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from engram import bridge
+
+
+def vault_at(root: Path) -> Path:
+    (root / "Raw/Notes").mkdir(parents=True)
+    (root / "Raw/Notes/test.json").write_text("{}")
+    (root / "index.md").write_text("Index")
+    return root
+
+
+def test_bridge_refuses_missing_mounts_and_incomplete_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = vault_at(tmp_path / "vault")
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    for case in ("unavailable", "symlink", "missing"):
+        note = root / "note.md"
+        if case == "unavailable":
+            note.write_text("pending")
+            monkeypatch.setattr(bridge, "is_available", lambda p, note=note: p != note)
+        elif case == "symlink":
+            note.unlink()
+            note.symlink_to(tmp_path / "elsewhere")
+        else:
+            note.unlink()
+            (root / "index.md").unlink()
+        with pytest.raises(ValueError):
+            bridge.sync(root, "remote", tmp_path / "state", "unison")
+    run.assert_not_called()
+
+
+def test_cloud_transport_uses_only_pinned_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = vault_at(tmp_path / "vault")
+    profile = tmp_path / "private config"
+    profile.write_text("Host engram-cloud")
+    runner = Mock(return_value=subprocess.CompletedProcess([], 0, b""))
+    monkeypatch.setattr(subprocess, "run", runner)
+    assert (
+        bridge.sync(
+            root,
+            "ssh://engram-cloud//var/lib/engram/2brain",
+            tmp_path / "state",
+            "unison",
+            profile,
+        )
+        == 0
+    )
+    command = runner.call_args.args[0]
+    assert "-F" in command[command.index("-sshargs") + 1]
+    assert str(profile) in command[command.index("-sshargs") + 1]
+    assert "-force" not in command and "-prefer" not in command
+    assert "TELEGRAM_BOT_TOKEN" not in runner.call_args.kwargs["env"]
+
+
+@pytest.mark.skipif(
+    not shutil.which("unison"), reason="requires the optional Unison bridge"
+)
+def test_sleep_catchup_conflicts_and_hidden_files(tmp_path: Path) -> None:
+    local = vault_at(tmp_path / "iCloud" / "2brain")
+    remote = vault_at(tmp_path / "server" / "2brain")
+    state = tmp_path / "private"
+    (local / ".obsidian").mkdir()
+    (local / ".obsidian/workspace.json").write_text("local settings")
+    (remote / ".env").write_text("secret")
+    assert bridge.sync(local, str(remote), state, "unison") == 0
+    (remote / "AI").mkdir()
+    page = Path("AI/Cloud article.md")
+    (remote / page).write_text("captured while offline")
+    (local / "mobile.md").write_text("edited on phone")
+    assert bridge.sync(local, str(remote), state, "unison") == 0
+    assert bridge.sync(local, str(remote), state, "unison") == 0
+    assert (local / page).read_text() == "captured while offline"
+    assert (remote / "mobile.md").read_text() == "edited on phone"
+    assert not (local / ".env").exists() and not (remote / ".obsidian").exists()
+    (remote / page).write_text("cloud edit")
+    (local / page).write_text("different iCloud edit")
+    assert bridge.sync(local, str(remote), state, "unison") == 1
+    assert (local / page).read_text() == "different iCloud edit"
+    assert (remote / page).read_text() == "cloud edit"
+    assert os.stat(state).st_mode & 0o077 == 0
