@@ -195,6 +195,8 @@ def _fallback(raw: str) -> Enrichment:
 def _build_user_message(raw_body: str, fetched: dict[str, str]) -> str:
     parts = [f"USER INPUT:\n{raw_body}"]
     for url, content in fetched.items():
+        if len(content) > 30_000:
+            content = content[:30_000] + "\n...[truncated]"
         parts.append(f"\n\nFETCHED CONTENT for {url}:\n{content}")
     if not fetched and re.search(r"https?://", raw_body):
         parts.append("\n\n[Note: URL(s) in the input could not be fetched.]")
@@ -656,6 +658,8 @@ def _build_notes_block(hits: list[SearchHit]) -> str:
     parts: list[str] = []
     for h in hits:
         body = load_note_body(h.path)
+        if h.passage and body and h.passage not in body:
+            body += "\n\nMatched passage from this note or its archived source:\n" + h.passage
         parts.append(f"### [[{h.title}]] (folder: {h.category})\n{body}")
     return "\n\n---\n\n".join(parts)
 

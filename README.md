@@ -220,6 +220,8 @@ The test suite covers the bot handlers, vault indexing, embeddings, dedupe, link
 
 ## Privacy and storage
 
+See the [2brain recovery and review guide](SECOND_BRAIN.md) for encrypted snapshots, isolated restore tests, recovered sources, offline search and the private weekly digest.
+
 The bot accepts allowlisted users in private chats only. Everyone on the allowlist has access to the same vault. Lock down old logs and replace the token through BotFather if an earlier release logged it. The updated logger suppresses HTTP request details and excludes exception messages and raw model output.
 
 The SQLite journal, backups and staged files contain sensitive plaintext. Keep the state directory on a private, encrypted, persistent filesystem outside the synced vault. The bot retains source text and operation history for recovery, including after undo. Completed jobs discard their Telegram JSON but keep replay identifiers. The new embedding cache is also kept in this directory. Its first refresh can re-embed eligible notes.

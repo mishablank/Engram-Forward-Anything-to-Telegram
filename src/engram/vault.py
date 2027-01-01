@@ -30,6 +30,7 @@ class SearchHit:
     snippet: str
     score: int
     category: str  # vault-relative folder, e.g. "AI"
+    passage: str = ""
 
 
 @dataclass

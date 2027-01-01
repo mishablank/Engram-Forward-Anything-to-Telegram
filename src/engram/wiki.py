@@ -518,9 +518,14 @@ def maintain(
 
 
 def backup(root: Path, state: Path) -> Path:
-    """Keep one local, integrity-checked snapshot per weekday outside iCloud."""
+    """Use sealed snapshots when configured, otherwise retain the original daily backup."""
     if state.resolve().is_relative_to(root.resolve()) or not root.is_dir():
         raise Conflict
+    if _checked(state, state / "protection/recipient").is_file():
+        from .protect import run
+
+        result = run(root, state, Path.home() / ".config/engram/2brain-recovery.agekey")
+        return state / "sealed" / result["file"]
     today = datetime.now().astimezone().date()
     directory = _checked(state, state / "wiki-backups")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

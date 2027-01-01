@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 
 JINA_READER = "https://r.jina.ai/"
 TIMEOUT = 30.0
-MAX_CHARS = 30_000  # cap per URL to keep prompts bounded
+MAX_CHARS = 500_000  # Archive limit. The enrichment prompt has a smaller budget.
 
 SHORTENERS = (
     "t.co/", "bit.ly/", "tinyurl.com/", "ow.ly/", "buff.ly/",
