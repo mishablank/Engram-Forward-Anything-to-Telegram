@@ -12,11 +12,13 @@ from pathlib import Path
 from anthropic import Anthropic, AnthropicError
 from openai import OpenAI, OpenAIError
 
-from . import ai_topics, claims
+from . import ai_topics, claims, wiki
 from .config import DEFAULT_CATEGORIES, DEFAULT_CATEGORY, REDO_MODEL, SUMMARY_MODEL
 from .embeddings import SemanticIndex, hybrid_search
+from .journal import Conflict
+from .links import Links
 from .openai_capture import complete
-from .vault import SearchHit, VaultIndex, load_note_body
+from .vault import SEARCH_EXCLUDES, SearchHit, VaultIndex, load_note_body
 
 log = logging.getLogger(__name__)
 
@@ -728,18 +730,60 @@ def _build_notes_block(hits: list[SearchHit]) -> str:
     return "\n\n---\n\n".join(parts)
 
 
-def _restore_dated_citations(text: str, hits: list[SearchHit]) -> str:
-    # A note heading may omit the timestamp that /save needs in the filename.
-    titles: dict[str, list[str]] = {}
+def _with_evidence(
+    hits: list[SearchHit], root: Path, ignore: tuple[str, ...]
+) -> list[SearchHit]:
+    """Include originals quoted in visible, managed synthesis blocks, never arbitrary links."""
+    result = list(hits)
+    seen = {hit.path for hit in hits}
+    links = None
+    for hit in hits:
+        if hit.path.parent != root / "Synthesis":
+            continue
+        try:
+            if not wiki._managed(hit.path)[1]:
+                continue
+        except (Conflict, OSError):
+            continue
+        for name, title, quote in re.findall(
+            r"^> - \[\[([^|\]\n]+)\|([^\]\n]+)\]\] · “(.+)”$", load_note_body(hit.path), re.M
+        ):
+            links = links or Links(root, ignore)
+            path = links.resolve(name)
+            if not path or path in seen or path.stem != title:
+                continue
+            rel = path.relative_to(root)
+            if rel.parts[0] in {"Synthesis", "Answers"} or path.resolve() != root.resolve() / rel:
+                continue
+            original = re.sub(r"\\([\[\]<>])", r"\1", quote)
+            if original not in wiki._passages(load_note_body(path)).values():
+                continue
+            result.append(SearchHit(path, title, original, 0, rel.parent.as_posix()))
+            seen.add(path)
+            if len(result) >= len(hits) + 4:
+                return result
+    return result
+
+
+def _restore_dated_citations(text: str, hits: list[SearchHit], root: Path) -> str:
+    titles: dict[str, set[Path]] = {}
     for hit in hits:
         short = re.sub(r"^\d{4}-\d\d-\d\d \d\d-\d\d ", "", hit.title)
-        titles.setdefault(short, []).append(hit.title)
+        full = hit.path.relative_to(root).with_suffix("").as_posix()
+        for name in (hit.title, short, full):
+            titles.setdefault(name.casefold(), set()).add(hit.path)
 
     def restore(match: re.Match[str]) -> str:
-        matches = titles.get(match[1], [])
-        return f"[[{matches[0]}]]" if len(matches) == 1 else match[0]
+        name, _, alias = match[1].partition("|")
+        matches = titles.get(name.strip().casefold(), set())
+        if len(matches) != 1:
+            return match[0]
+        path = next(iter(matches))
+        if alias and alias != path.stem:
+            return match[0]
+        return f"[[{path.stem}]]"
 
-    return re.sub(r"\[\[([^\[\]\n|#]+)\]\]", restore, text)
+    return re.sub(r"\[\[([^\[\]\n#]+)\]\]", restore, text)
 
 
 def answer_from_vault(
@@ -757,6 +801,8 @@ def answer_from_vault(
             answer="No vault notes matched that question.",
             sources=[],
         )
+    ignore = semantic_index.ignore_dirs if isinstance(semantic_index, SemanticIndex) else SEARCH_EXCLUDES
+    hits = _with_evidence(hits, base_dir, ignore)
     notes_block = _build_notes_block(hits)
     user_msg = (
         f"QUESTION: {question}\n\n"
@@ -780,7 +826,7 @@ def answer_from_vault(
                 limit=1500,
                 reasoning_effort="medium",
             )
-            return AskResult(answer=_restore_dated_citations(text, hits), sources=hits)
+            return AskResult(answer=_restore_dated_citations(text, hits, base_dir), sources=hits)
         resp = client.messages.create(
             model=SUMMARY_MODEL,
             max_tokens=1500,

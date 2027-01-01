@@ -336,3 +336,21 @@ def test_topic_ranking_preserves_strongest_hit_and_raw_similarity(tmp_path: Path
     guides[0].unlink()
     assert guides[0] not in [h.path for h in idx.nearest(query, 3)]
     assert guides[2] not in [h.path for h in idx.nearest(query, 3)]
+
+
+def test_passages_available_during_embedding_outage(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    embedder = StubEmbedder()
+    index = SemanticIndex(tmp_path, embedder)
+    index.refresh()
+    note = tmp_path / "AI/Test.md"
+    _write(note, "Immediate searchable passage.")
+
+    def unavailable(texts):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(embedder, "embed", unavailable)
+    with pytest.raises(RuntimeError, match="offline"):
+        index.update([note])
+    assert [hit.path for hit in index.search_passages("Immediate")] == [note]

@@ -470,3 +470,76 @@ async def test_save_rejects_unsupported_or_expired_answers(tmp_path: Path, monke
         )
         await bot.save_answer(state, _fake_update(msg))
     assert not (root / "Answers").exists()
+
+
+async def test_save_citations_from_visible_synthesis_evidence(tmp_path, monkeypatch):
+    from engram import linker
+    from engram.vault import SearchHit
+
+    state = make_state(tmp_path, monkeypatch)
+    root = state.config.base_dir
+    first = put(root / "AI/2027-01-01 10-00 First.md", "Pilot begins in March.")
+    other = put(root / "AI/Other.md", "The new date is May.")
+    put(root / "AI/Unrelated.md", "Unrelated.")
+    put(root / "Raw/Secret.md", "Private.")
+    page = root / "Synthesis/Pilot synthesis.md"
+    page.parent.mkdir(exist_ok=True)
+    wiki._write(page, None, (
+        "# Pilot synthesis\n"
+        f"> - [[AI/{first.stem}|{first.stem}]] · “Pilot begins in March.”\n"
+        "> - [[AI/Other|Other]] · “The new date is May.”\n"
+        "> - [[Raw/Secret|Secret]] · “Private.”\n"
+        "[[AI/Unrelated|Unrelated]]"
+    ))
+    hit = SearchHit(page, page.stem, "", 10, "Synthesis")
+    monkeypatch.setattr(linker, "hybrid_search", lambda *a, **kw: [hit])
+    ai = MagicMock(spec=OpenAI)
+    ai.chat.completions.create.return_value = reply(
+        "March [[First]], now May [[AI/Other|Other]]. [[Pilot synthesis]]"
+    )
+    result = answer_from_vault("When?", root, ai)
+    assert {h.path for h in result.sources} == {page, first, other}
+    assert f"[[{first.stem}]]" in result.answer and "[[Other]]" in result.answer
+    msg = _fake_message("/save")
+    msg.reply_to_message = SimpleNamespace(message_id=33)
+    state._ask_threads[(999, 33)] = bot._AskThread(
+        [("When?", result.answer)], created_at=bot.time.time(), sources=[h.path for h in result.sources]
+    )
+    await bot.save_answer(state, _fake_update(msg))
+    assert len(list((root / "Answers").glob("*.md"))) == 1
+    other.write_text("Different source.")
+    assert other not in {h.path for h in answer_from_vault("When?", root, ai).sources}
+
+
+def test_busy_wiki_defers_only_overviews(tmp_path, monkeypatch):
+    example(tmp_path)
+    put(tmp_path / "AI/Third.md", "Different project.")
+    gen = MagicMock(side_effect=[json.dumps(response()), '{"supported":[1]}'] * 2)
+    monkeypatch.setattr(wiki, "complete", gen)
+    stats = wiki.maintain(tmp_path, MagicMock(), defer_overviews=True)
+    assert stats["deferred"] and stats["written"] == 1
+    assert (tmp_path / "Synthesis/Orchid synthesis.md").exists()
+    assert not (tmp_path / "Synthesis/AI overview.md").exists()
+    assert wiki.maintain(tmp_path, MagicMock())["written"] == 1
+    assert (tmp_path / "Synthesis/AI overview.md").exists()
+    assert gen.call_count == 4
+
+
+async def test_deferred_overview_runs_after_quiet_period(tmp_path, monkeypatch):
+    state = make_state(tmp_path, monkeypatch)
+    calls = []
+
+    def scan(*args, defer_overviews, **kwargs):
+        calls.append(defer_overviews)
+        return {"written": 0, "unavailable": 0, "failures": 0, "deferred": defer_overviews}
+
+    monkeypatch.setattr(bot, "OVERVIEW_QUIET_SECONDS", 0.05)
+    monkeypatch.setattr(wiki, "run_maintenance", scan)
+    state.wiki_ready.set()
+    task = asyncio.create_task(bot._synthesis_worker(state))
+    try:
+        await until(lambda: len(calls) >= 2)
+        assert calls == [True, False]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

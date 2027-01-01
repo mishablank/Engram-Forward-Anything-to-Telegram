@@ -139,6 +139,8 @@ def _error_message(exc: Exception) -> str:
 
 
 VAULT_REFRESH_SECONDS = 600
+OVERVIEW_QUIET_SECONDS = 45
+OVERVIEW_MAX_WAIT_SECONDS = 180
 MEDIA_GROUP_DEBOUNCE = 2.0
 PENDING_TTL_SECONDS = 3600
 SEARCH_RESULT_LIMIT = 8
@@ -1479,19 +1481,32 @@ async def _synthesis_worker(state: BotState) -> None:
     def publish(path: Path) -> None:
         loop.call_soon_threadsafe(state.changed, path)
 
+    # Coalesce expensive whole-folder reviews during a burst of related captures.
+    deadline = None
     while True:
+        wait = VAULT_REFRESH_SECONDS
+        if deadline is not None:
+            wait = min(wait, OVERVIEW_QUIET_SECONDS, max(0, deadline - loop.time()))
         try:
-            async with asyncio.timeout(VAULT_REFRESH_SECONDS):
+            async with asyncio.timeout(wait):
                 await state.wiki_ready.wait()
         except TimeoutError:
             pass
-        # Clear before starting so events during a slow pass request another one.
+        defer = state.wiki_ready.is_set() and (deadline is None or loop.time() < deadline)
         state.wiki_ready.clear()
         started = time.monotonic()
+        if not defer:
+            deadline = None
         try:
             stats = await asyncio.to_thread(
-                wiki.run_maintenance, state.config, state._state_dir, on_publish=publish
+                wiki.run_maintenance,
+                state.config,
+                state._state_dir,
+                on_publish=publish,
+                defer_overviews=defer,
             )
+            if stats.get("deferred") and deadline is None:
+                deadline = loop.time() + OVERVIEW_MAX_WAIT_SECONDS
             log.info(
                 "Wiki completed in %.3fs: %d published, %d failed, %d unavailable",
                 time.monotonic() - started,

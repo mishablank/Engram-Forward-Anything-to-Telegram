@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -22,6 +23,7 @@ from .vault import (
     SNIPPET_WINDOW,
     SearchHit,
     _extract_tags,
+    _extract_urls,
     _make_snippet,
     _strip_frontmatter,
     excluded,
@@ -311,14 +313,15 @@ class SemanticIndex:
             conn.executemany("DELETE FROM passages WHERE path=?", [(rel,) for rel in removed])
             for rel in removed:
                 self._passage_stamps.pop(rel, None)
-        vectors = {}
-        for i in range(0, len(changed), EMBED_BATCH_SIZE):
-            batch = changed[i : i + EMBED_BATCH_SIZE]
-            encoded = self.embedder.embed([item[3] for item in batch])
-            if len(encoded) != len(batch) or any(len(vec) != self.embedder.dim for vec in encoded):
-                raise ValueError("Invalid embedding batch")
-            for (rel, stamp, digest, _), vec in zip(batch, encoded):
-                vectors[rel] = (stamp, digest, vec)
+        if changed:
+            # Publish local search even when the embedding provider stalls or fails.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(self._encode, changed)
+                self._passages(current, full)
+                vectors = pending.result()
+        else:
+            self._passages(current, full)
+            vectors = {}
         if vectors:
             with sqlite3.connect(self.db_path) as conn:
                 conn.executemany(
@@ -345,13 +348,31 @@ class SemanticIndex:
                 self._paths = paths
                 self._matrix = np.vstack(chunks) if chunks else None
 
-        self._passages(current, full)
+    def _encode(
+        self, changed: list[tuple[str, float, str, str]]
+    ) -> dict[str, tuple[float, str, list[float]]]:
+        vectors = {}
+        for i in range(0, len(changed), EMBED_BATCH_SIZE):
+            batch = changed[i : i + EMBED_BATCH_SIZE]
+            encoded = self.embedder.embed([item[3] for item in batch])
+            if len(encoded) != len(batch) or any(len(vec) != self.embedder.dim for vec in encoded):
+                raise ValueError("Invalid embedding batch")
+            for (rel, stamp, digest, _), vec in zip(batch, encoded):
+                vectors[rel] = (stamp, digest, vec)
+        return vectors
 
     def _originals(
         self, wanted: set[str], *, include_recovered: bool = True
     ) -> dict[str, list[str]]:
         journal = self.db_path.with_name("captures.sqlite3")
         folder = self.base_dir / "Raw/Captures"
+        # Recovered editions require a live source URL. Avoid scanning the archive
+        # on every text capture, project, synthesis and saved answer.
+        if include_recovered and (self.base_dir / "Raw/Recovered").is_dir() and len(wanted) <= 8:
+            include_recovered = any(
+                _extract_urls(_read_for_ranking(self.base_dir / rel, self.base_dir, self.ignore_dirs))
+                for rel in wanted
+            )
         records = recovered(self.base_dir, wanted) if include_recovered else {}
         if not journal.is_file() or journal.is_symlink() or not folder.is_dir():
             return records
@@ -434,9 +455,16 @@ class SemanticIndex:
                     if offset + 2000 >= len(text):
                         break
         with sqlite3.connect(self.db_path) as conn:
+            if not full and paths == unchanged:
+                return
+            sql = "SELECT path,hash FROM passages"
+            params = ()
+            if not full and len(paths) <= 500:
+                params = tuple(paths - unchanged)
+                sql += " WHERE path IN (" + ",".join("?" for _ in params) + ")"
             old = {
                 (p, h)
-                for p, h in conn.execute("SELECT path,hash FROM passages")
+                for p, h in conn.execute(sql, params)
                 if (full or p in paths) and p not in unchanged
             }
             conn.executemany("DELETE FROM passages WHERE path=? AND hash=?", old - current.keys())

@@ -393,6 +393,7 @@ def maintain(
     *,
     failed_jobs: int = 0,
     retry_delay: int = 0,
+    defer_overviews: bool = False,
     on_publish: Callable[[Path], None] | None = None,
 ) -> dict:
     if not root.is_dir() or root.is_symlink():
@@ -487,6 +488,11 @@ def maintain(
                 if fingerprint in deferred:
                     issues.append(deferred[fingerprint])
                     stats["failures"] += 1
+                    continue
+                if defer_overviews and topic == dest and len(inputs) >= 2:
+                    stats["deferred"] = True
+                    if "## Conflicting evidence" in notes.get(dest, ""):
+                        conflicts.append(_link(dest))
                     continue
                 if len(inputs) < 2:
                     text = (
@@ -641,7 +647,11 @@ def initialized(root: Path) -> bool:
 
 
 def run_maintenance(
-    config: Config, state: Path, *, on_publish: Callable[[Path], None] | None = None
+    config: Config,
+    state: Path,
+    *,
+    on_publish: Callable[[Path], None] | None = None,
+    defer_overviews: bool = False,
 ) -> dict:
     if config.capture_provider != "openai":
         raise RuntimeError("Wiki synthesis requires the OpenAI provider")
@@ -660,6 +670,7 @@ def run_maintenance(
                 config.private_folders,
                 failed_jobs=failed,
                 retry_delay=6 * 3600,
+                defer_overviews=defer_overviews,
                 on_publish=on_publish,
             )
         if result.get("notes"):

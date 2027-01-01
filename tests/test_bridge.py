@@ -89,3 +89,24 @@ def test_sleep_catchup_conflicts_and_hidden_files(tmp_path: Path) -> None:
     assert (local / page).read_text() == "different iCloud edit"
     assert (remote / page).read_text() == "cloud edit"
     assert os.stat(state).st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize(("code", "delay"), [(0, 2), (1, 30), (3, 30)])
+def test_bridge_rescans_promptly_only_after_success(tmp_path, monkeypatch, code, delay):
+    import sys
+
+    root = vault_at(tmp_path / "vault")
+    monkeypatch.setattr(sys, "argv", [
+        "bridge", "--vault", str(root), "--state", str(tmp_path / "state"),
+        "--ssh-config", "profile", "--unison", "unison",
+    ])
+    monkeypatch.setattr(bridge, "sync", lambda *args: code)
+    sleep = Mock(side_effect=SystemExit)
+    monkeypatch.setattr(bridge.time, "sleep", sleep)
+    old = os.umask(0o077)
+    try:
+        with pytest.raises(SystemExit):
+            bridge.main()
+    finally:
+        os.umask(old)
+    sleep.assert_called_once_with(delay)

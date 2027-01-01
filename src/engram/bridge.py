@@ -134,7 +134,7 @@ def main() -> None:
         tmp.replace(state / "status.json")
         if args.once:
             raise SystemExit(code)
-        time.sleep(15 if code == 0 else 30)
+        time.sleep(2 if code == 0 else 30)
 
 
 if __name__ == "__main__":
