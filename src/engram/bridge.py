@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -108,6 +109,39 @@ def sync(
     return result.returncode
 
 
+def _replica_stamp(root: Path, profile: Path) -> tuple[int, bytes] | None:
+    # Only metadata is compared here. Unison remains the sole writer and checks file contents.
+    remote = (
+        "sudo -n -Hu engram find /var/lib/engram/2brain -name '.*' -prune "
+        r"-o -printf '%i:%C@:%s\0' | sha256sum"
+    )
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/ssh", "-F", str(profile), "-o", "BatchMode=yes", "engram-cloud",
+             "bash -o pipefail -c " + shlex.quote(remote)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode or not re.fullmatch(rb"[a-f0-9]{64}  -\n", probe.stdout):
+            return None
+        entries = []
+        for folder, dirs, files in os.walk(root, onerror=_raise_scan_error):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in [*dirs, *sorted(f for f in files if not f.startswith("."))]:
+                path = Path(folder) / name
+                stat = path.lstat()
+                entries.append((path, stat.st_ino, stat.st_ctime_ns, stat.st_size, getattr(stat, "st_flags", 0)))
+        return hash(tuple(entries)), probe.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _raise_scan_error(error: OSError) -> None:
+    raise error
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, required=True)
@@ -125,8 +159,15 @@ def main() -> None:
     ):
         parser.error("Use a private, absolute state directory outside the vault")
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    previous = None
+    reconcile = 0.0
     while True:
         try:
+            stamp = None if args.once else _replica_stamp(args.vault, args.ssh_config)
+            if stamp is not None and stamp == previous and time.monotonic() < reconcile:
+                time.sleep(2)
+                continue
+            previous = None
             code = sync(
                 args.vault,
                 "ssh://engram-cloud//var/lib/engram/2brain",
@@ -134,6 +175,9 @@ def main() -> None:
                 args.unison,
                 args.ssh_config,
             )
+            if code == 0:
+                previous = stamp
+                reconcile = time.monotonic() + 60
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             code = 3
             (state / "last-error.txt").write_text(type(exc).__name__)

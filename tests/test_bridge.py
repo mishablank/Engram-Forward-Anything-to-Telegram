@@ -100,6 +100,7 @@ def test_bridge_rescans_promptly_only_after_success(tmp_path, monkeypatch, code,
         "bridge", "--vault", str(root), "--state", str(tmp_path / "state"),
         "--ssh-config", "profile", "--unison", "unison",
     ])
+    monkeypatch.setattr(bridge, "_replica_stamp", lambda *_: None)
     monkeypatch.setattr(bridge, "sync", lambda *args: code)
     sleep = Mock(side_effect=SystemExit)
     monkeypatch.setattr(bridge.time, "sleep", sleep)
@@ -139,3 +140,54 @@ def test_retry_rechecks_replica_before_running_unison(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Download"):
         bridge.sync(root, "remote", tmp_path / "state", "unison")
     run.assert_called_once()
+
+
+def test_idle_probe_tracks_local_edits_remote_changes_and_probe_errors(tmp_path, monkeypatch):
+    root = vault_at(tmp_path / "vault")
+    profile = tmp_path / "config"
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0, b"a" * 64 + b"  -\n"))
+    monkeypatch.setattr(subprocess, "run", probe)
+    first = bridge._replica_stamp(root, profile)
+    assert first and bridge._replica_stamp(root, profile) == first
+    assert str(profile) in probe.call_args.args[0]
+    note = root / "index.md"
+    before = note.stat()
+    note.write_text("Other")
+    os.utime(note, ns=(before.st_atime_ns, before.st_mtime_ns))
+    second = bridge._replica_stamp(root, profile)
+    assert second != first
+    probe.return_value = subprocess.CompletedProcess([], 0, b"b" * 64 + b"  -\n")
+    assert bridge._replica_stamp(root, profile) != second
+    probe.return_value = subprocess.CompletedProcess([], 1, b"b" * 64 + b"  -\n")
+    assert bridge._replica_stamp(root, profile) is None
+
+
+def test_bridge_skips_only_verified_idle_cycles_and_reconciles_periodically(tmp_path, monkeypatch):
+    import sys
+
+    root = vault_at(tmp_path / "vault")
+    monkeypatch.setattr(sys, "argv", [
+        "bridge", "--vault", str(root), "--state", str(tmp_path / "state"),
+        "--ssh-config", "profile", "--unison", "unison",
+    ])
+    stamps = iter(["A", "A", "B", "B", "B", None])
+    monkeypatch.setattr(bridge, "_replica_stamp", lambda *_: next(stamps))
+    run = Mock(return_value=0)
+    monkeypatch.setattr(bridge, "sync", run)
+    ticks = [0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: ticks[0])
+    expected = iter([1, 1, 2, 2, 3, 4])
+
+    def sleep(delay):
+        assert run.call_count == next(expected)
+        ticks[0] += 31
+        if ticks[0] == 186:
+            raise SystemExit
+
+    monkeypatch.setattr(bridge.time, "sleep", sleep)
+    old = os.umask(0o077)
+    try:
+        with pytest.raises(SystemExit):
+            bridge.main()
+    finally:
+        os.umask(old)
