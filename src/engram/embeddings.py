@@ -13,7 +13,8 @@ from typing import Protocol
 
 import numpy as np
 
-from .config import EMBEDDING_DIM, EMBEDDING_MODEL
+from .config import EMBEDDING_DIM, EMBEDDING_MODEL, ENTITY_TYPE_FOLDERS
+from .entities import _read_observations
 from .recovery import recovered
 from .vault import (
     FRONTMATTER_RE,
@@ -29,12 +30,15 @@ from .vault import (
     search_vault,
     synthesis_text,
 )
+from .wiki import _link
 
 log = logging.getLogger(__name__)
 
 DB_RELATIVE_PATH = Path(".tg-obsidian-bot") / "embeddings.db"
 EMBED_BATCH_SIZE = 64
 SURFACE_MAX_CHARS = 2000
+TOPIC_WINDOW = 20
+MIN_CONTEXT_SCORE = 0.30
 IGNORE_DIRS = SEARCH_EXCLUDES
 
 
@@ -116,6 +120,81 @@ class NearestHit:
     path: Path
     score: float
     passage: str = ""
+
+
+def _topic_query(query: str) -> bool:
+    return "[[" not in query and (query.rstrip().endswith("?") or len(query.split()) >= 4)
+
+
+def _read_for_ranking(path: Path, root: Path, ignore: tuple[str, ...]) -> str:
+    if excluded(path, root, ignore) or not is_available(path):
+        return ""
+    try:
+        if path.resolve() != root.resolve() / path.relative_to(root):
+            return ""
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _with_topic_context(
+    order: list[Path], candidates: list[NearestHit], root: Path, ignore: tuple[str, ...]
+) -> list[Path]:
+    """Keep the leading result and surface close overview matches alongside it."""
+    if not order or not candidates:
+        return order
+    # A topic has to compete with the best note. Include a second only for a near tie.
+    floor = max(MIN_CONTEXT_SCORE, 0.70 * candidates[0].score)
+    topics = {}
+    for hit in candidates[:TOPIC_WINDOW]:
+        if hit.score < floor:
+            break
+        path = hit.path
+        if path.parent != root / "Synthesis" or not path.stem.startswith("Core - "):
+            continue
+        text = _read_for_ranking(path, root, ignore)
+        if not text:
+            continue
+        topics[path] = text.partition("## Reading list")[2]
+        floor = max(floor, 0.90 * hit.score)
+        if len(topics) == 2:
+            break
+    if not topics:
+        return order
+
+    # Resolve close topics with the sources cited by the strongest semantic matches.
+    if len(topics) > 1:
+        references = []
+        for hit in candidates[:5]:
+            if hit.path.parent.name in ENTITY_TYPE_FOLDERS.values():
+                body = _read_for_ranking(hit.path, root, ignore)
+                references.extend({ref.casefold() for _, ref in _read_observations(body) if ref})
+            elif hit.path.parent.name != "Synthesis":
+                references.append(hit.path.stem.casefold())
+
+        def support(path: Path) -> int:
+            reading = topics[path].casefold()
+            return sum(f"|{ref}]]" in reading or f"[{ref}](" in reading for ref in references)
+
+        winner = max(topics, key=support)
+    else:
+        winner = next(iter(topics))
+    # Promote evidence only if it was independently retrieved from the same query.
+    links = set(topics[winner].splitlines())
+    context = [winner]
+    for hit in candidates[:TOPIC_WINDOW]:
+        if hit.score < MIN_CONTEXT_SCORE:
+            break
+        if (
+            "- " + _link(hit.path.relative_to(root)) in links
+            and not excluded(hit.path, root, ignore)
+            and is_available(hit.path)
+        ):
+            context.append(hit.path)
+            break
+    if len(context) == 1:
+        context.extend(topics)
+    return list(dict.fromkeys([order[0], *context, *order]))
 
 
 class SemanticIndex:
@@ -268,10 +347,12 @@ class SemanticIndex:
 
         self._passages(current, full)
 
-    def _originals(self, wanted: set[str]) -> dict[str, list[str]]:
+    def _originals(
+        self, wanted: set[str], *, include_recovered: bool = True
+    ) -> dict[str, list[str]]:
         journal = self.db_path.with_name("captures.sqlite3")
         folder = self.base_dir / "Raw/Captures"
-        records = recovered(self.base_dir, wanted)
+        records = recovered(self.base_dir, wanted) if include_recovered else {}
         if not journal.is_file() or journal.is_symlink() or not folder.is_dir():
             return records
         if folder.resolve() != self.base_dir.resolve() / "Raw/Captures":
@@ -306,6 +387,26 @@ class SemanticIndex:
                 if isinstance(text, str) and text.strip():
                     texts.append(f"{url}\n{text}")
         return records
+
+    def _outbound_passages(self, matches: dict[Path, str]) -> dict[Path, str]:
+        """Only expose passages reproducible from a live note or a saved Telegram capture."""
+        if not matches:
+            return {}
+        paths = {p: p.relative_to(self.base_dir).as_posix() for p in matches}
+        originals = self._originals(set(paths.values()), include_recovered=False)
+        safe = {}
+        for path, rel in paths.items():
+            note = _read_for_ranking(path, self.base_dir, self.ignore_dirs)
+            if not note:
+                continue
+            body = _strip_frontmatter(note).strip()
+            if path.parent.name == "Synthesis":
+                body = synthesis_text(body)
+            if any(
+                matches[path] in text for text in [path.stem + "\n" + body, *originals.get(rel, [])]
+            ):
+                safe[path] = matches[path]
+        return safe
 
     def _passages(self, paths: set[str], full: bool) -> None:
         originals = self._originals(paths)
@@ -388,10 +489,12 @@ class SemanticIndex:
                 _normalize(np.vstack([_blob_to_vector(r[1]) for r in rows])) if rows else None
             )
 
-    def nearest(self, query: str, k: int = 5, *, passages: bool = False) -> list[NearestHit]:
+    def nearest(
+        self, query: str, k: int = 5, *, passages: bool = False, rerank: bool = True
+    ) -> list[NearestHit]:
         with self._snapshot:
             paths, matrix = self._paths, self._matrix
-        if not self.enabled or matrix is None or not paths:
+        if not self.enabled or matrix is None or not paths or k <= 0:
             return []
         query_vec = self.embedder.embed([query])
         if not query_vec:
@@ -406,8 +509,10 @@ class SemanticIndex:
             return []
         q = q / (np.linalg.norm(q) or 1.0)
         scores = matrix @ q
+        contextual = rerank and _topic_query(query)
+        limit = max(k, TOPIC_WINDOW) if contextual else k
         if passages:
-            matches = self.search_passages(query, k)
+            matches = self.search_passages(query, limit)
             scores_by_path = dict(zip(paths, scores, strict=True))
             for rank, match in enumerate(matches):
                 if match.path in scores_by_path:
@@ -420,16 +525,22 @@ class SemanticIndex:
                 and is_available(path)
                 and not excluded(path, self.base_dir, self.ignore_dirs)
             ]
-            return sorted(merged, key=lambda hit: -hit.score)[:k]
-        if k >= len(scores):
-            order = np.argsort(-scores)
+            hits = sorted(merged, key=lambda hit: -hit.score)[:limit]
         else:
-            top = np.argpartition(-scores, k)[:k]
-            order = top[np.argsort(-scores[top])]
-        return [NearestHit(path=paths[i], score=float(scores[i])) for i in order]
+            if limit >= len(scores):
+                order = np.argsort(-scores)
+            else:
+                top = np.argpartition(-scores, limit)[:limit]
+                order = top[np.argsort(-scores[top])]
+            hits = [NearestHit(path=paths[i], score=float(scores[i])) for i in order]
+        if contextual:
+            lookup = {h.path: h for h in hits}
+            ranked = _with_topic_context(list(lookup), hits, self.base_dir, self.ignore_dirs)
+            return [lookup[p] for p in ranked[:k]]
+        return hits[:k]
 
     def nearest_excluding(self, query: str, exclude: Path, k: int = 5) -> list[NearestHit]:
-        hits = self.nearest(query, k=k + 1)
+        hits = self.nearest(query, k=k + 1, rerank=False)
         return [h for h in hits if h.path != exclude][:k]
 
     def nearest_for_path(self, path: Path, k: int = 5) -> list[NearestHit]:
@@ -487,6 +598,9 @@ def hybrid_search(
     if semantic_index is None:
         return bm25[:k]
 
+    contextual = (
+        isinstance(semantic_index, SemanticIndex) and semantic_index.enabled and _topic_query(query)
+    )
     if not semantic_index.enabled:
         if not isinstance(semantic_index, SemanticIndex):
             return bm25[:k]
@@ -494,7 +608,8 @@ def hybrid_search(
         if not semantic:
             return bm25[:k]
     elif isinstance(semantic_index, SemanticIndex):
-        semantic = semantic_index.nearest(query, k=max(k, 10), passages=True)
+        limit = max(k, TOPIC_WINDOW if contextual else 10)
+        semantic = semantic_index.nearest(query, k=limit, passages=True, rerank=False)
     else:
         semantic = semantic_index.nearest(query, k=max(k, 10))
     if not semantic and not bm25:
@@ -514,9 +629,11 @@ def hybrid_search(
         )
 
     named = named_titles(query)
-    ordered = sorted(scores.items(), key=lambda x: (x[0].stem.lower() not in named, -x[1]))[:k]
+    ordered = sorted(scores, key=lambda p: (p.stem.lower() not in named, -scores[p]))
+    if contextual:
+        ordered = _with_topic_context(ordered, semantic, base_dir, ignore)
     hits: list[SearchHit] = []
-    for path, fused in ordered:
+    for path in ordered[:k]:
         existing = bm25_lookup.get(path)
         if existing is not None:
             hits.append(
@@ -538,7 +655,14 @@ def hybrid_search(
                     category=_category_for(path, base_dir),
                 )
             )
-    by_path = {hit.path: getattr(hit, "passage", "") for hit in semantic}
+    selected = {hit.path for hit in hits}
+    by_path = {
+        hit.path: hit.passage
+        for hit in semantic
+        if getattr(hit, "passage", "") and hit.path in selected
+    }
+    if isinstance(semantic_index, SemanticIndex):
+        by_path = semantic_index._outbound_passages(by_path)
     for hit in hits:
         hit.passage = by_path.get(hit.path, "")
         if hit.passage:

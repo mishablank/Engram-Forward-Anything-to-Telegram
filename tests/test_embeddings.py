@@ -291,3 +291,48 @@ def test_nearest_excluding_skips_given_path(tmp_path: Path) -> None:
     hits = idx.nearest_excluding("alpha", exclude=a, k=2)
     assert all(h.path != a for h in hits)
     assert b in [h.path for h in hits]
+
+
+def test_topic_ranking_preserves_strongest_hit_and_raw_similarity(tmp_path: Path) -> None:
+    from engram.embeddings import hybrid_search
+
+    query = "How can I repair an old bicycle?"
+    concepts = [tmp_path / f"Concepts/Part {i}.md" for i in range(12)]
+    guides = [tmp_path / f"Synthesis/Core - Guide {i}.md" for i in range(3)]
+    weights = [0.60 - 0.01 * i for i in range(12)] + [0.48, 0.47, 0.20]
+    scores = {p.stem: weight for p, weight in zip(concepts + guides, weights, strict=True)}
+    for path in concepts + guides:
+        _write(path, "Maintenance")
+
+    class Angles:
+        dim = 2
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            cosines = [scores.get(text.splitlines()[0], 1.0) for text in texts]
+            return [[x, (1 - x * x) ** 0.5] for x in cosines]
+
+    idx = SemanticIndex(tmp_path, Angles())
+    idx.refresh()
+    expected = [concepts[0], *guides[:2]]
+    assert [h.path for h in idx.nearest(query, 3)] == expected
+    assert [h.path for h in idx.nearest(query, 30)[:3]] == expected
+    assert [h.path for h in hybrid_search(tmp_path, query, 3, idx)] == expected
+    assert [h.path for h in idx.nearest(query, 3, rerank=False)] == concepts[:3]
+    assert [h.path for h in idx.nearest("bicycle", 3)] == concepts[:3]
+    assert hybrid_search(tmp_path, query + " [[Part 7]]", 3, idx)[0].path == concepts[7]
+    source = tmp_path / "Reading/Manual.md"
+    _write(source, "Manual")
+    scores[source.stem] = 0.44
+    _write(concepts[0], "## Observations\n- Fix the brakes. ([[Manual]])")
+    _write(guides[0], "## Reading list\n- [[Reading/Other|Other]]")
+    _write(guides[1], "## Reading list\n- [[Reading/Manual|Manual]]")
+    idx.refresh()
+    assert [h.path for h in idx.nearest(query, 3)] == [concepts[0], guides[1], source]
+    assert [h.path for h in hybrid_search(tmp_path, query, 3, idx)] == [
+        concepts[0],
+        guides[1],
+        source,
+    ]
+    guides[0].unlink()
+    assert guides[0] not in [h.path for h in idx.nearest(query, 3)]
+    assert guides[2] not in [h.path for h in idx.nearest(query, 3)]

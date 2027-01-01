@@ -108,7 +108,10 @@ def find_semantic_duplicate(
     if not query:
         return None
     skip = skip_paths or set()
-    hits = semantic_index.nearest(query, k=3)
+    if isinstance(semantic_index, SemanticIndex):
+        hits = semantic_index.nearest(query, k=3, rerank=False)
+    else:
+        hits = semantic_index.nearest(query, k=3)
     for hit in hits:
         if hit.path in skip:
             continue

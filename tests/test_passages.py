@@ -1,12 +1,13 @@
 import sqlite3
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
 from engram import fetcher, wiki
 from engram.embeddings import SemanticIndex, hybrid_search
-from engram.linker import _build_notes_block, _build_user_message
+from engram.linker import _build_notes_block, _build_user_message, answer_from_vault
 
 
 class Words:
@@ -102,7 +103,21 @@ def test_recovered_sources_require_matching_live_note_and_hash(tmp_path: Path) -
     idx = SemanticIndex(root, None, db_path=tmp_path / "offline.db")
     idx.refresh_passages()
     assert idx.search_passages("violet sundial")[0].path == note
-    assert "violet sundial" in _build_notes_block(hybrid_search(root, "violet sundial", 3, idx))
+    assert "violet sundial" in idx.search_passages("violet sundial")[0].passage
+    for provider in (None, Words()):
+        search = SemanticIndex(root, provider, db_path=tmp_path / "offline.db")
+        if provider:
+            search.refresh()
+        hits = hybrid_search(root, "violet sundial", 3, search)
+        assert hits[0].path == note
+        assert "violet sundial" not in _build_notes_block(hits)
+        assert "violet sundial" not in hits[0].snippet
+        assert not hits[0].passage
+        client = MagicMock()
+        answer_from_vault("sundial", root, client, semantic_index=search)
+        prompt = client.messages.create.call_args.kwargs["messages"][0]["content"]
+        assert "Summary" in prompt
+        assert "violet sundial" not in prompt
     assert set(root.rglob("*.md")) == {note}
     (root / "Partial.md").write_text("Recovered violet " * 5)
     idx.refresh_passages()
