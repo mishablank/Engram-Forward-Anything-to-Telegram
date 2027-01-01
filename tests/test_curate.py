@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -79,6 +80,57 @@ def test_digest_only_once_and_only_to_owner(
     with pytest.raises(ValueError):
         curate.weekly(cfg, state, now + timedelta(days=7), "private")
     assert send.call_count == 1
+
+
+def test_cloud_digest_keeps_vault_read_only_and_honors_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = sample(tmp_path)
+    state = tmp_path / "state"
+    folder = state / "curation"
+    groups = {"Agents": {"tags": ["ai-agents"], "question": "What changed?", "days": 7}}
+    start = datetime(2027, 1, 4, 8, tzinfo=UTC)
+    curate.review(cfg, state, groups, start - timedelta(days=2), None)
+    plan = {
+        "owner": 7,
+        "root": str(cfg.base_dir.resolve()),
+        "first_digest": "2027-01-04T09:00:00+01:00",
+        "topics": groups,
+    }
+    (folder / "plan.json").write_text(json.dumps(plan))
+    (cfg.base_dir / "AI/Two.md").write_text("New finding. #ai-agents")
+    (cfg.base_dir / "Synthesis/Core - Agents.md").write_text("Updated on Mac")
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in cfg.base_dir.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    send = Mock()
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr(curate, "datetime", clock)
+    monkeypatch.setattr(curate, "send", send)
+    monkeypatch.setattr(curate, "load_config", lambda: cfg)
+    monkeypatch.setenv("ENGRAM_STATE_DIR", str(state))
+    monkeypatch.setattr("sys.argv", ["curate", "--digest-only"])
+    clock.now.return_value = start
+    curate.main()
+    send.assert_not_called()
+    monkeypatch.setattr("sys.argv", ["curate", "--digest-only", "--scheduled"])
+    for due in (start, datetime(2027, 7, 5, 8, tzinfo=UTC)):
+        clock.now.return_value = due - timedelta(seconds=1)
+        count = send.call_count
+        curate.main()
+        assert send.call_count == count
+        clock.now.return_value = due
+        curate.main()
+        clock.now.return_value = due + timedelta(minutes=15)
+        curate.main()
+        assert send.call_count == count + 1
+    assert snapshot() == before
+    assert send.call_args_list[0].args[:2] == (cfg, 7)
+    body = send.call_args_list[0].args[2]
+    assert "New finding" in body and "Secret" not in body
+    assert "backup" not in body.lower()
 
 
 def test_local_updates_remove_unsupported_claims_and_keep_source_history(tmp_path: Path) -> None:

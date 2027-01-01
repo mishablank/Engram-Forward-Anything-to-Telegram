@@ -153,6 +153,29 @@ def watch_sources(
     return alerts
 
 
+def digest_findings(folder: Path, now: datetime, cfg: Config) -> list[str]:
+    path = folder / "insights.json"
+    if not path.exists():
+        return []
+    try:
+        ledger = json.loads(read_current(path) or b"{}")
+        if ledger.get("scope") != wiki._hash(wiki._json(list(cfg.private_folders))):
+            return ["Review settings changed. Waiting for fresh findings."]
+        lines = []
+        day = now.date()
+        monday = day - timedelta(days=day.weekday())
+        for title in ("Knowledge graph", "Weekly synthesis", "External verification"):
+            item = ledger.get(title, {})
+            expected = day if title == "Knowledge graph" else monday
+            summary = "No current result. Check the review job."
+            if item.get("period") == expected.isoformat():
+                summary = item["summary"][:650]
+            lines.extend(["", title, summary])
+        return [*lines, "Full reports in 2brain → Maintenance."]
+    except (OSError, Conflict, AttributeError, TypeError, ValueError, KeyError):
+        return ["Review results unavailable. Check the review job."]
+
+
 def review(
     cfg: Config,
     state: Path,
@@ -160,6 +183,8 @@ def review(
     now: datetime,
     client: OpenAI | None,
     approved: list[str] | None = None,
+    *,
+    digest_only: bool = False,
 ) -> dict:
     root = cfg.base_dir
     folder = state / "curation"
@@ -204,11 +229,13 @@ def review(
         meta = status.setdefault(title, {})
         fingerprint = wiki._hash(wiki._json([spec, {str(p): checksums[str(p)] for p in inputs}]))
         old = read_current(page)
-        changed = meta.get("fingerprint") != fingerprint or old is None
+        changed = meta.get("fingerprint") != fingerprint or (old is None and not digest_only)
         due = meta.get("next", "") <= date
         link = wiki._link(rel) if old else title
         if len(inputs) < 2:
-            if old:
+            if digest_only:
+                meta.clear()
+            elif old:
                 try:
                     publish(root, rel, f"# {title}\n\nInsufficient current evidence.", old)
                     meta.clear()
@@ -216,7 +243,7 @@ def review(
                     errors.append(title)
             board.append(f"- {title} · {len(inputs)} sources · needs more evidence")
             continue
-        if old and meta.get("hash") and wiki._hash(old) != meta["hash"]:
+        if not digest_only and old and meta.get("hash") and wiki._hash(old) != meta["hash"]:
             errors.append(title)
             board.append(f"- {link} · hand edited, review before updating")
             continue
@@ -230,7 +257,7 @@ def review(
                         for p, t in inputs.items()
                     }
                     if client is None:
-                        analysis = local_review(old, clean, revised)
+                        analysis = local_review(None if digest_only else old, clean, revised)
                     else:
                         review_text = wiki._synthesize(client, Path(title + ".md"), clean, {}, {})
                         analysis = review_text.split("\n\n", 1)[1]
@@ -243,12 +270,10 @@ def review(
                         analysis,
                         "## Reading list\n" + "\n".join("- " + wiki._link(p) for p in inputs),
                     ]
-                    publish(root, rel, "\n\n".join(body), old)
-                    meta.update(
-                        fingerprint=fingerprint,
-                        hash=wiki._hash(page.read_bytes()),
-                        finding=short_finding(analysis),
-                    )
+                    if not digest_only:
+                        publish(root, rel, "\n\n".join(body), old)
+                        meta["hash"] = wiki._hash(page.read_bytes())
+                    meta.update(fingerprint=fingerprint, finding=short_finding(analysis))
                     link = wiki._link(rel)
                     events.append(
                         {"day": date, "at": now.timestamp(), "topic": title, "first": old is None}
@@ -268,7 +293,7 @@ def review(
                 print("Review deferred", title, type(error).__name__, flush=True)
                 meta.update(failed=fingerprint, retry=now.timestamp() + 6 * 3600)
                 errors.append(title)
-        if title not in errors and old and not changed:
+        if not digest_only and title not in errors and old and not changed:
             meta["finding"] = short_finding(old.decode().split("\n\n", 3)[-1])
         action = "needs review" if title in errors else "next " + meta["next"]
         board.append(
@@ -283,7 +308,8 @@ def review(
         ignore_dirs=(*SEARCH_EXCLUDES, *cfg.private_folders),
         db_path=state / "reading.db",
     )
-    index.refresh_passages()
+    if not digest_only:
+        index.refresh_passages()
     originals = index._originals({str(p) for p in linked})
     missing = {
         p
@@ -360,11 +386,14 @@ def review(
             and status[e["topic"]].get("finding")
         )
     )
-    summary.append(f"{len(topics)} topic pages created or revised")
+    summary.append(f"{len(topics)} topics with changes")
+    summary.extend(digest_findings(folder, now, cfg))
     if alerts:
         summary.extend(["", "Public source checks", *alerts[:5]])
     status_file = state / "protection/last.json"
-    if status_file.is_file():
+    if digest_only:
+        summary.append("Based on the cloud vault. Offline edits appear after sync.")
+    elif status_file.is_file():
         backup = json.loads(status_file.read_bytes())
         if (
             now.timestamp() - backup["verified_at"] > 7200
@@ -391,8 +420,9 @@ def review(
     digest = "\n".join(summary)
     if data != (json.loads(prev) if prev else {}):
         atomic_write(ledger, wiki._json(data), prev)
-    path = Path("Maintenance/Core topics.md")
-    publish(root, path, "\n\n".join(board), read_current(root / path))
+    if not digest_only:
+        path = Path("Maintenance/Core topics.md")
+        publish(root, path, "\n\n".join(board), read_current(root / path))
     return {"sources": len(notes), "covered": len(covered), "errors": errors, "digest": digest}
 
 
@@ -439,6 +469,7 @@ def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("--scheduled", action="store_true")
+    parser.add_argument("--digest-only", action="store_true", help="Leave vault pages unchanged")
     parser.add_argument("--find", help="Search the local reading index without sending a message")
     args = parser.parse_args()
     cfg = load_config()
@@ -464,10 +495,19 @@ def main() -> None:
             for item in index.search_passages(args.find):
                 print(item.path.relative_to(cfg.base_dir))
             return
-        now = datetime.now().astimezone()
-        result = review(cfg, state, plan["topics"], now, None, plan.get("watch_repos"))
+        first = datetime.fromisoformat(plan["first_digest"])
+        now = datetime.now().astimezone(first.tzinfo)
+        result = review(
+            cfg,
+            state,
+            plan["topics"],
+            now,
+            None,
+            plan.get("watch_repos"),
+            digest_only=args.digest_only,
+        )
         digest = result.pop("digest")
-        if args.scheduled and now >= datetime.fromisoformat(plan["first_digest"]).astimezone():
+        if args.scheduled and now >= first.astimezone():
             weekly(cfg, state, now, digest)
         preview = folder / "preview.txt"
         old = read_current(preview)

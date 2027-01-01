@@ -34,10 +34,10 @@ To add already verified text from Python, use `engram.recovery.save` with the va
 ## Reviews and local search
 
 - Open `Maintenance/Core topics.md` in Obsidian. This page links to the topic pages, overdue sources, missing article copies and notes still outside any topic.
-- The review agent reads `~/.engram/curation/plan.json` every 15 minutes. The plan determines the vault, single private recipient, first digest date, topic selectors, questions and review intervals.
+- The Mac review agent reads `~/.engram/curation/plan.json` hourly. It updates the local reading index, topic pages and preview. It runs without `--scheduled`.
 - Only original eligible notes feed topic reviews. Changes refresh the local reading index and affected pages. Previously reviewed claims require matching source quotes. New excerpts await review. Pages with manual edits are flagged. Previous versions are retained in `Maintenance/Versions`.
-- External checks are off by default. The optional `watch_repos` list accepts approved public GitHub owner/repository names already cited in the vault. It checks README revisions daily, without sending note content or following redirects. Changes are flagged for review.
-- The private digest runs Monday at 09:00 Mac time, with same-week catch-up on wake. It uses the configured sole Telegram owner. The local preview is `~/.engram/curation/preview.txt`. The dated receipt moves from `sending` to `sent`. If sending is uncertain, check the actual chat before retrying. No automatic resend follows an ambiguous response.
+- The separate optional `watch_repos` list checks approved GitHub README revisions daily. The weekly evidence check below is independent.
+- The private digest runs on the Engram server every Monday at 09:00 fixed GMT+1 (08:00 UTC). The Mac can be off. Edits made only on an offline Mac appear after sync. The Mac preview and cloud digest use separate review histories.
 - The Mac index uses SQLite full-text search over overlapping passages. It includes archived captures matched to the local journal and recovered text matched to eligible notes. You can rebuild this index without OpenAI. A recovered passage can help locate its note locally. Only passages independently present in the note or its saved Telegram capture may appear in bot snippets and answer prompts.
 - For questions and longer queries, semantic search keeps the leading match and looks for a relevant core page among the first 20 candidates. When two pages are close, references in the strongest results help choose between them. A supporting note can move up only if it appears in both the reading list and the search candidates. Duplicate detection still uses raw cosine similarity. The bot uses the updated behavior after deployment.
 
@@ -46,4 +46,24 @@ To add already verified text from Python, use `engram.recovery.save` with the va
 .venv/bin/python -B -m engram.curate --find "local search"
 ```
 
-The first command refreshes the review pages and preview without delivering a digest. The second searches the local index. Only the scheduled job uses `--scheduled`.
+The first command refreshes the review pages and preview without delivering a digest. The second searches the local index.
+
+## Cloud digest
+
+The [weekly timer](deploy/engram-digest.timer) runs the [one-shot job](deploy/engram-digest.service) with `--digest-only --scheduled`. The job uses a separate code copy in `/opt/engram/digest/src`, reads the cloud vault without writing to it and delivers only to the single configured Telegram owner. It does not poll Telegram. Keep the Mac sender disabled.
+
+The server keeps its plan, ledger, preview and dated receipts in `/var/lib/engram/state/curation`. The plan points to `/var/lib/engram/2brain` and specifies `first_digest` with the explicit `+01:00` offset. Update the server plan separately if topic preferences change. Keep this directory private and preserve it across deployments.
+
+Check the next run with `systemctl list-timers engram-digest.timer`. The persistent timer catches up after server downtime. For a preview use the service environment and command without `--scheduled`. A weekly receipt moves from `sending` to `sent`. If delivery is uncertain, inspect the chat before retrying. No automatic resend follows an ambiguous response.
+
+## Daily graph and weekly evidence
+
+The [daily timer](deploy/engram-insights.timer) runs [Engram insights](deploy/engram-insights.service) at 06:00 UTC. It writes reports only under `Maintenance` and keeps previous versions. Manual edits stop replacement. The job never sends messages. Monday's digest reads its findings two hours later.
+
+- **Knowledge graph** checks eligible sources and derived pages for broken or ambiguous links, shared titles, identical source URLs or text, pages with no incoming links and mentions of entities that have no direct connection. It proposes links and merges for review. It leaves the originals intact.
+- **Weekly synthesis** compares original notes across topics, including uncategorized sources, using the configured OpenAI provider. Claims go through a separate evidence check. Expand the quotes in Obsidian to see their source notes.
+- **External verification** compares one saved claim per selected URL against the first 10,000 characters of current text or a repository README. A capture awaiting review gets an availability check only. The model must return a matching quote for support or possible conflict. A second assessment must confirm any conflict. Missing evidence is inconclusive. A page change alone cannot disprove a claim. Verification checks what the publisher says, without independent corroboration.
+
+The weekly jobs run on the first successful pass of each UTC week, normally Monday. The private server file `/var/lib/engram/state/curation/public-sources.json` holds an array of reviewed public HTTPS URLs. Only exact entries still cited in eligible notes are requested. Use canonical links without trailing slashes, query strings, fragments, credentials or private hosts. Redirects are disabled. New URLs need review before inclusion. The job sends public page excerpts and eligible saved claims to OpenAI. The external websites receive no vault text.
+
+Deploy `insights.py` alongside `curate.py` in the digest code copy. Preserve `curation/insights.json` in server state. It tracks the last completed period, digest highlights and public page hashes. The daily service retries a failed pass once after ten minutes, skipping completed reports. Unavailable individual websites are listed in the weekly report. Check `systemctl list-timers engram-insights.timer engram-digest.timer` and `journalctl -u engram-insights.service` on the server.

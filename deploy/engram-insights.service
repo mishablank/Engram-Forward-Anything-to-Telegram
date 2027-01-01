@@ -1,0 +1,38 @@
+[Unit]
+Description=Engram daily graph and weekly evidence review
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/engram
+StartLimitIntervalSec=6h
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+User=engram
+Group=engram
+UMask=0077
+WorkingDirectory=/opt/engram/digest
+EnvironmentFile=/etc/engram/bot.env
+Environment=HOME=/var/lib/engram
+Environment=PYTHONPATH=/opt/engram/digest/src
+Environment=BASE_DIR=/var/lib/engram/2brain
+Environment=ENGRAM_STATE_DIR=/var/lib/engram/state
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+ExecStart=/opt/engram/venv/bin/python -B -m engram.insights
+TimeoutStartSec=35min
+Restart=on-failure
+RestartSec=10min
+MemoryMax=192M
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/engram/state /var/lib/engram/2brain/Maintenance
