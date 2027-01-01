@@ -54,8 +54,10 @@ def select(notes: dict[Path, str], spec: dict) -> dict[Path, str]:
     return {
         p: t
         for p, t in notes.items()
-        if tags.intersection(_extract_tags(t))
-        or any(word.casefold() in p.stem.casefold() for word in spec.get("titles", []))
+        if (
+            tags.intersection(found := _extract_tags(t))
+            and ("detail" not in spec or spec["detail"] in found)
+        ) or any(word.casefold() in p.stem.casefold() for word in spec.get("titles", []))
     }
 
 
@@ -545,7 +547,9 @@ def review(
                     if client is None or digest_only:
                         analysis = local_review(None if digest_only else old, clean, revised)
                     else:
-                        review_text = wiki._synthesize(client, Path(title + ".md"), clean, {}, {})
+                        review_text = wiki._synthesize(
+                            client, Path(title + ".md"), clean, {}, {}, question=spec["question"]
+                        )
                         analysis = review_text.split("\n\n", 1)[1]
                     if any(read_current(root / p) != text.encode() for p, text in inputs.items()):
                         raise Conflict

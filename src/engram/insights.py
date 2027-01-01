@@ -148,8 +148,11 @@ def deep(
         for p, t in notes.items()
     }
     topics = {title: curate.select(notes, spec) for title, spec in groups.items()}
-    # Use original notes for claims. Topic names only guide the cross-topic comparison.
-    hints = {p: {t: "" for t in groups if p in topics[t]} for p in clean}
+    # The questions guide the comparison. Only the original notes supply evidence.
+    hints = {
+        p: {t: groups[t].get("question", "") for t in groups if p in topics[t]}
+        for p in clean
+    }
     topic = Path(
         f"Weekly patterns across topics, conflicting evidence and emerging connections for {now.date()}.md"
     )

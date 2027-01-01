@@ -12,7 +12,7 @@ from pathlib import Path
 from anthropic import Anthropic, AnthropicError
 from openai import OpenAI, OpenAIError
 
-from . import claims
+from . import ai_topics, claims
 from .config import DEFAULT_CATEGORIES, DEFAULT_CATEGORY, REDO_MODEL, SUMMARY_MODEL
 from .embeddings import SemanticIndex, hybrid_search
 from .openai_capture import complete
@@ -93,7 +93,7 @@ Return ONLY a JSON object with these fields:
 - "title_kind": classify the central thesis separately from background facts. Use Hypothesis for an open comparison, Prediction for a forecast, Opinion for an argument. Use the exact English kind labels from the rules. Keep the title neutral, without a label.
 - "summary": Up to {sentences} distinct points summarizing the actual content. {summary_format} Be concrete and specific – quote names, numbers, claims, and key terminology from the source. Do NOT include the URL in the summary itself. Attribute each point to its own speaker or source. Lead with the central claim and its type. Never combine details from different speakers or attach an absence of evidence in the capture to a named document. Use a separate point attributed to the capture for missing results. If the fetched content is too short or empty, summarize what is actually there in fewer sentences and clearly state the source was inaccessible.
 - "related": up to 5 {links}. Empty list if none fit.
-- "tags": up to 5 lowercase tags (no #, hyphens for spaces). Reuse existing tags when possible; invent new ones only when none fit.
+{ai_topics.RULES}- "tags": up to 5 lowercase tags (no #, hyphens for spaces). Reuse existing tags when possible; invent new ones only when none fit.
 - "confidence": one of "high", "medium", "low" — your confidence that "folder" is correct. Use "low" when the input is ambiguous, terse ("interesting"), domain-straddling, or content was unfetchable; "medium" when plausible but multiple folders fit; "high" when the routing is clear.
 
 Critical: never invent or guess facts about the source. If the fetched content is missing, say so.""" + claims.RULES + ("" if numbered else claims.FORMAT)
@@ -173,7 +173,7 @@ def _parse_response(
         title=title,
         summary=summary,
         related=related,
-        tags=tags[:MAX_TAGS],
+        tags=ai_topics.classify_tags(data, tags, MAX_TAGS),
         folder=folder,
         source_type=src,
         confidence=conf,
@@ -227,10 +227,14 @@ _BRIEF_SCHEMA = {
         "confidence": {"type": "string", "enum": list(CONFIDENCE_LEVELS)},
         "title": {"type": "string"},
         "kind": {"type": "string", "enum": [*claims.KINDS, "Mixed"]},
+        "ai_topic": ai_topics.TOPIC_SCHEMA,
+        "ai_secondary": ai_topics.TOPIC_SCHEMA,
         "tags": {"type": "string"},
         "related": {"type": "array", "items": {"type": "integer"}},
     },
-    "required": ["folder", "confidence", "title", "tags", "related", "kind"],
+    "required": [
+        "folder", "confidence", "title", "tags", "related", "kind", "ai_topic", "ai_secondary"
+    ],
     "additionalProperties": False,
 }
 
@@ -285,7 +289,7 @@ folder = best fit:
 confidence = high for a clear fit, medium for multiple fits, low for ambiguous or terse input.
 title = precise 5-9 word headline in source language. Keep numbers, tense and intent. Never infer dates, including relative terms such as today.
 tags = space-separated lowercase topic tags, typically 2-3. Hyphenate phrases. No commas or #.
-Derive tags from the input alone. Reuse these when relevant: {", ".join(relevant_tags)}
+{ai_topics.RULES}Derive tool and technique tags from the input alone. Reuse these when relevant: {", ".join(relevant_tags)}
 related = [] unless a note shares a specific subject. Return at most 5 IDs. A broad theme is insufficient.
 Existing notes:
 {_numbered_titles(index)}""" + claims.RULES + " Give kind for the exact text. Use Mixed for multiple kinds."
@@ -295,7 +299,7 @@ Existing notes:
             "Never infer an activity, object, date or person. Preserve days, times and "
             "numbers in the headline. Prefer Personal for reminders and everyday belongings. "
             "For tags, copy 2-3 important words verbatim from the input in lowercase. "
-            "Preserve the word forms. Do not infer a topic or use synonyms."
+            "Keep tags literal. Only ai_topic and ai_secondary may be inferred."
         )
         properties = _BRIEF_SCHEMA["properties"]
         schema = {
@@ -338,7 +342,7 @@ def photo_note(
         "subject is mentioned, otherwise [].\nFolder rules\n"
         f"{_category_rules_block(categories)}\nNote titles\n{_numbered_titles(index)}"
     )
-    system += claims.RULES + " Give kind for the exact text. Use Mixed for multiple kinds."
+    system += ai_topics.RULES + claims.RULES + " Give kind for the exact text. Use Mixed for multiple kinds."
     fields = {"text": {"type": "string"}, **_BRIEF_SCHEMA["properties"]}
     fields["folder"] = {"type": "string", "enum": list(categories)}
     fields["related"] = {**fields["related"], "maxItems": MAX_RELATED}
@@ -360,7 +364,9 @@ def _parse_brief(
     fields: dict, raw: str, index: VaultIndex, categories: tuple[str, ...], *, grounded: bool
 ) -> Enrichment | None:
     words = set(re.findall(r"\w+", raw.casefold()))
-    if not isinstance(fields, dict) or set(fields) != set(_BRIEF_SCHEMA["required"]):
+    if not isinstance(fields, dict) or (
+        set(fields) | {"ai_topic", "ai_secondary"}
+    ) != set(_BRIEF_SCHEMA["required"]):
         return None
     kind = fields["kind"]
     if kind not in claims.KINDS:
@@ -389,13 +395,14 @@ def _parse_brief(
         title = " ".join(raw.split()[:9]).encode()[:200].decode(errors="ignore")
     if grounded:
         tags = [t for t in tags if words.issuperset(t.casefold().split("-"))]
-        if not tags:
-            return None
+    tags = ai_topics.classify_tags(fields, [t.lower() for t in tags], MAX_TAGS)
+    if not tags:
+        return None
     return Enrichment(
         title=claims.headline(title.strip(), kind),
         summary=f"- **{kind}** · Captured text · {raw.strip()}",
         related=[index.titles[i - 1] for i in dict.fromkeys(related)],
-        tags=list(dict.fromkeys(t.lower() for t in tags)),
+        tags=tags,
         folder=folder,
         confidence=confidence,
     )
@@ -520,6 +527,8 @@ def _openai_summary(
         "source_type": {"type": "string", "enum": list(SOURCE_TYPES)},
         "title": {"type": "string"},
         "title_kind": claims.KIND_SCHEMA,
+        "ai_topic": ai_topics.TOPIC_SCHEMA,
+        "ai_secondary": ai_topics.TOPIC_SCHEMA,
         "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5},
         "related": {**_BRIEF_SCHEMA["properties"]["related"], "maxItems": MAX_RELATED},
         "summary": {

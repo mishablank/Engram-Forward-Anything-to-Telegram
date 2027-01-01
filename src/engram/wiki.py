@@ -194,12 +194,18 @@ def _synthesize(
     entity_paths: dict[str, Path],
     *,
     retry: bool = False,
+    question: str = "",
 ) -> str:
     paths = list(inputs)
     sources = [
         {"id": i, "title": p.stem, "passages": _passages(inputs[p])} for i, p in enumerate(paths, 1)
     ]
     system = _SYSTEM
+    if question:
+        system += (
+            " Focus on the review question. Report only supported findings relevant to it. "
+            "Identify gaps when the sources cannot answer it. Review question: " + question
+        )
     if retry:
         system += (
             " The previous draft lacked distinct, correctly attributed support from two notes. "
@@ -288,7 +294,9 @@ def _synthesize(
         (conflicts if conflict else claims).extend(lines)
     if len(used) < 2:
         if not retry and any(attribution.labeled_lines(body) for body in inputs.values()):
-            return _synthesize(client, topic, inputs, context, entity_paths, retry=True)
+            return _synthesize(
+                client, topic, inputs, context, entity_paths, retry=True, question=question
+            )
         raise ValueError("Insufficient support")
     if len(quoted) == 1 and any(
         passage.replace("\u2014", "–") not in quoted
@@ -297,7 +305,9 @@ def _synthesize(
     ):
         if retry:
             raise ValueError("Only repeated evidence survived review")
-        return _synthesize(client, topic, inputs, context, entity_paths, retry=True)
+        return _synthesize(
+            client, topic, inputs, context, entity_paths, retry=True, question=question
+        )
     if context:
         sections = [f"# {topic.stem}\n{len(used)} cited notes from {len(paths)} sources."]
     else:
