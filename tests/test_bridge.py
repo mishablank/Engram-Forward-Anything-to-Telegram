@@ -110,3 +110,32 @@ def test_bridge_rescans_promptly_only_after_success(tmp_path, monkeypatch, code,
     finally:
         os.umask(old)
     sleep.assert_called_once_with(delay)
+
+
+@pytest.mark.parametrize("code,reason,calls", [
+    (2, b"has been modified during synchronization.  Transfer aborted.", 2),
+    (1, b"conflict", 1),
+    (2, b"disk full", 1),
+    (3, b"connection lost", 1),
+])
+def test_retry_only_a_racing_transfer_once(tmp_path, monkeypatch, code, reason, calls):
+    root = vault_at(tmp_path / "vault")
+    result = subprocess.CompletedProcess([], code, reason)
+    run = Mock(return_value=result)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert bridge.sync(root, "remote", tmp_path / "state", "unison") == code
+    assert run.call_count == calls
+
+
+def test_retry_rechecks_replica_before_running_unison(tmp_path, monkeypatch):
+    root = vault_at(tmp_path / "vault")
+
+    def race(*args, **kwargs):
+        (root / "note.icloud").touch()
+        return subprocess.CompletedProcess([], 2, b"has been modified during synchronization.")
+
+    run = Mock(side_effect=race)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="Download"):
+        bridge.sync(root, "remote", tmp_path / "state", "unison")
+    run.assert_called_once()

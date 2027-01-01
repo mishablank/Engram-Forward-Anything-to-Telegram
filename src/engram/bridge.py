@@ -87,14 +87,22 @@ def sync(
         CLOUDSDK_CORE_DISABLE_PROMPTS="true",
         CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true",
     )
-    result = subprocess.run(
-        args,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=180,
-        check=False,
-    )
+    for attempt in range(2):
+        result = subprocess.run(
+            args,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=180,
+            check=False,
+        )
+        if (
+            attempt or result.returncode != 2
+            or b"has been modified during synchronization." not in result.stdout
+        ):
+            break
+        # A new capture raced the read. Reconcile both replicas again without forcing a winner.
+        _check_local(root)
     if result.returncode:
         (state / "last-error.txt").write_bytes(result.stdout[-8192:])
     return result.returncode
