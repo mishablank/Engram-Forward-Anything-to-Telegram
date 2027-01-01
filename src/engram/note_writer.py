@@ -37,6 +37,7 @@ class CapturedMessage:
     review_pending: bool = False
     review_reason: str = ""
     capture_id: str = ""
+    source: str = "telegram"
 
 
 def extract_urls(text: str) -> list[str]:
@@ -87,7 +88,7 @@ def build_content(
     lines: list[str] = []
     lines.append("---")
     lines.append(f"created: {msg.created.isoformat(timespec='seconds')}")
-    lines.append("source: telegram")
+    lines.append(f"source: {msg.source}")
     lines.append(f"source-type: {msg.source_type}")
     if msg.source_urls:
         lines.append("urls:")

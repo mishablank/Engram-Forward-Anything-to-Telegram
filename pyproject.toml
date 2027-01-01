@@ -25,6 +25,7 @@ classifiers = [
 ]
 dependencies = [
     "anthropic>=0.100.0",
+    "google-auth[requests]>=2.40,<3",
     "numpy>=2.0",
     "openai>=2.36.0",
     "pypdf>=4.0",

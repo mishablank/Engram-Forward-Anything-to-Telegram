@@ -75,7 +75,7 @@ def _surface_text(path: Path) -> str:
     fm = FRONTMATTER_RE.match(text)
     body = text[fm.end() :] if fm else text
     fields = fm.group(1).splitlines() if fm else []
-    if "source: telegram" in fields:
+    if {"source: telegram", "source: google-form"}.intersection(fields):
         paragraphs = [
             line
             for line in body.splitlines()

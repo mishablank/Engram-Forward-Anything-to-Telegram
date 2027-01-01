@@ -74,6 +74,7 @@ from .vault import (
     is_available,
     load_note_body,
     scan_vault,
+    search_vault,
 )
 from .vision import ocr_image
 from .whisper import transcribe
@@ -686,6 +687,7 @@ async def _process_messages(
     forward_info: dict | None = None,
     token: str | None = None,
     chat_id: int = 0,
+    google_form: bool = False,
 ) -> tuple[Path, str]:
     token = token or secrets.token_urlsafe(10)
     if state.journal.operation(token):
@@ -714,7 +716,9 @@ async def _process_messages(
     if extra_text.strip():
         parts.append(extra_text.strip())
     raw_text = "\n\n".join(parts)
-    urls = list(dict.fromkeys(extract_urls(raw_text))) if messages or replace_path else []
+    urls = (
+        list(dict.fromkeys(extract_urls(raw_text))) if messages or replace_path or google_form else []
+    )
     failed = False
     staged = []
     missing_ocr = 0
@@ -790,7 +794,12 @@ async def _process_messages(
                 early = state.album_notes.pop(directory, None)
                 if early and early[0] == raw_text:
                     return early[1], early[2]
-            fetched = await _fetch_sources(state, urls) if urls else {}
+            if google_form and urls:
+                from .forms import public_pages
+
+                fetched = await asyncio.to_thread(public_pages, urls)
+            else:
+                fetched = await _fetch_sources(state, urls) if urls else {}
             index = state.vault_index().context(raw_text + " " + " ".join(fetched.values())[:4000])
             if brief and photo_metadata and index.titles == photo_index.titles:
                 return photo_metadata, await _duplicate(state, None, raw_text)
@@ -827,6 +836,13 @@ async def _process_messages(
             folder = enrichment.folder
         title = enrichment.title or None
         body_text = enrichment.summary or raw_text
+        if google_form and not failed and urls:
+            first, _, context = raw_text.partition("\n\n")
+            if first not in urls:
+                context = raw_text
+            if context.strip() and context.strip() not in body_text:
+                quoted = "\n".join(f"> {line}" for line in context.strip().splitlines())
+                body_text = f"{body_text}\n\n{quoted}"
         if brief and media and raw_text not in body_text:
             original = f"- **Report** · Captured text · {raw_text}"
             points = [claims.parse(line) for line in body_text.splitlines()]
@@ -907,6 +923,7 @@ async def _process_messages(
             original_message_id=info.get("message_id"),
             review_pending=bool(reasons),
             review_reason=", ".join(reasons),
+            source="google-form" if google_form else "telegram",
             capture_id=capture_id(previous or b"") or hashlib.sha256(token.encode()).hexdigest(),
         )
         links = Links(root, state.ignore_dirs)
@@ -935,7 +952,7 @@ async def _process_messages(
         try:
             state.journal.save(token, chat_id, path, previous, content.encode(), raw_text, failed)
         except Conflict:
-            if state.journal.operation(token):
+            if (google_form and replace_path) or state.journal.operation(token):
                 raise
             capture.review_pending = True
             capture.review_reason = "Concurrent edit prevented a safe merge"
@@ -944,7 +961,8 @@ async def _process_messages(
             content = build_content(capture, related=related, tags=tags)
             state.journal.save(token, chat_id, path, None, content.encode(), raw_text, failed)
             operation = " (review)"
-        state._last_capture[chat_id] = path
+        if not (google_form and replace_path):
+            state._last_capture[chat_id] = path
         extract = bool(state.workers and not failed and body_text.strip() and state.permitted(path))
         state.changed(path, await_entities=extract)
         if temporary:
@@ -1526,6 +1544,10 @@ async def start_workers(state: BotState, tg: Bot) -> None:
     ):
         state.receipts.put_nowait(job["token"])
     state.workers = [asyncio.create_task(_capture_worker(state, tg)) for _ in range(3)]
+    if os.environ.get("ENGRAM_RESPONSE_SHEET"):
+        from .forms import poll
+
+        state.workers.append(asyncio.create_task(poll(state)))
     state.workers.extend(
         [
             asyncio.create_task(_index_worker(state)),
@@ -1933,13 +1955,23 @@ def make_handlers(state: BotState):
                 "Usage: /search <query> — searches note titles, tags, and bodies."
             )
             return
-        hits = await asyncio.to_thread(
-            hybrid_search,
-            state.config.base_dir,
-            query,
-            SEARCH_RESULT_LIMIT,
-            state._semantic_index,
-        )
+        try:
+            hits = await asyncio.to_thread(
+                hybrid_search,
+                state.config.base_dir,
+                query,
+                SEARCH_RESULT_LIMIT,
+                state._semantic_index,
+            )
+        except OpenAIError:
+            log.warning("Semantic search unavailable, using local keyword matches")
+            hits = await asyncio.to_thread(
+                search_vault,
+                state.config.base_dir,
+                query,
+                SEARCH_RESULT_LIMIT,
+                state._semantic_index.ignore_dirs,
+            )
         if not hits:
             await update.effective_chat.send_message(f"No matches for: {query}")
             return

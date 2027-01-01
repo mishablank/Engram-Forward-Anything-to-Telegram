@@ -29,6 +29,28 @@ Built as a personal second-brain pipeline; published in case it's useful to anyo
 - **Capture controls** – Use Open for an Obsidian URI, Move to refile a newly created note, or Undo to reverse a capture. Retry is available for failed processing or enrichment.
 - **Private chats** – Only people on the allowlist can use the bot. They share one vault.
 
+## Private Google Forms capture
+
+This optional input supports one allowed Telegram user. Restrict the form to your Google account, collect **verified** email addresses and link it to a dedicated response spreadsheet. Keep the response tab first. After the timestamp and verified email columns, add these two paragraph questions in order.
+
+1. **Link or text** (required)
+2. **Why save this?** (optional)
+
+Enable the Google Sheets API and give a dedicated service account Viewer access to just that spreadsheet. Store its JSON credential outside the repository and vault. For systemd, add a service override with the following settings and replace the placeholders.
+
+```ini
+[Service]
+Environment=ENGRAM_RESPONSE_SHEET=SPREADSHEET_ID
+Environment=ENGRAM_FORM_OWNER=YOUR_VERIFIED_EMAIL
+LoadCredential=sheets-reader.json:/etc/engram/sheets-reader.json
+```
+
+Install the locked dependencies, reload systemd and restart Engram. Other process managers must provide the same environment variables and a `CREDENTIALS_DIRECTORY` containing `sheets-reader.json`. Leave `ENGRAM_RESPONSE_SHEET` unset to disable polling.
+
+Engram checks the sheet roughly once a minute. It skips unrecognized addresses and unsupported links. Submit only personal text or public HTTPS links. Google retains the responses, Jina Reader retrieves linked pages and the configured AI provider processes eligible content. Avoid credentials, private links and confidential documents.
+
+A form receipt confirms submission to Google. Search for a distinctive phrase in the vault to verify import. If enrichment fails, Engram saves the original for review and retries unchanged notes after five minutes, then hourly while running. Search falls back to local keywords during OpenAI errors.
+
 ## Links and renames
 
 Engram checks suggested links against available notes before saving. When a specific file is known, matching names can be distinguished by folder. A title alone cannot select among namesakes. Review queues exclude maintenance fixtures, archives, derived pages and private folders.

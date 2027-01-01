@@ -253,7 +253,7 @@ def weekly_captures(
 ) -> dict[Path, str]:
     def capture_key(text: str) -> tuple | None:
         header = FRONTMATTER_RE.match(text)
-        if header and "source: telegram" in header[1].splitlines():
+        if header and {"source: telegram", "source: google-form"}.intersection(header[1].splitlines()):
             created = re.search(r"^created: (.+)$", header[1], re.MULTILINE)
             if created:
                 return created[1], frozenset(_extract_urls(text))
