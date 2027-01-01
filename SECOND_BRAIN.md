@@ -49,7 +49,7 @@ Pause the Mac import before transferring a renewable grant. Use a private encryp
 
 Each run checks the X account and reads up to four pages of 25 bookmarks. It deduplicates source notes by post ID, excludes protected authors and sends public post or article text to OpenAI for an attributed summary and one practical experiment. It never opens embedded links or changes X. A private queue retains failures for the next run. Items marked unsafe are held for manual review. Inspect `journalctl -u engram-bookmarks.service` for counts. Check billing and the grant if fetching fails.
 
-New notes land in `Reading`. The job archives the available source text under `Raw/Recovered` with a checksum. The running bot picks up new files on its regular ten-minute scan. Use `/refresh` for an earlier search refresh. The manual `engram.bookmarks` CLI remains available for a separately authorized local setup.
+New notes land in `Reading`. After archiving the original text under `Raw/Recovered` with a checksum, the job sends the numeric post ID to the cloud bot over a private Unix socket in `ENGRAM_STATE_DIR`. The bot queues the note for immediate semantic search, full-text search and synthesis. The importer has no write access to the search database. Startup and ten-minute scans recover missed notifications. The manual `engram.bookmarks` CLI remains available for a separately authorized local setup.
 
 ## AI topics
 

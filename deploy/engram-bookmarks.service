@@ -18,6 +18,7 @@ Environment=HOME=/var/lib/engram
 Environment=PYTHONPATH=/opt/engram/current/src
 Environment=BASE_DIR=/var/lib/engram/2brain
 Environment=ENGRAM_X_STORE=/var/lib/engram/x-bookmarks
+Environment=ENGRAM_STATE_DIR=/var/lib/engram/state
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=OMP_NUM_THREADS=1
 ExecStart=/opt/engram/venv/bin/python -B -m engram.bookmark_job

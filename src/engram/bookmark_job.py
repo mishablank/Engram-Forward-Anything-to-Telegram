@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -43,6 +44,18 @@ def source(row: dict) -> tuple[str, str]:
     preview = bool(article) or not body or body.endswith(("…", "...", "\n-"))
     title = article.get("title", "")
     return f"{title}\n\n{text}".strip(), "preview" if preview else "post"
+
+
+def notify_index(key: str) -> None:
+    state = os.getenv("ENGRAM_STATE_DIR")
+    if not state:
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.settimeout(0.5)
+            sender.sendto(key.encode("ascii"), str(Path(state) / "bookmarks.sock"))
+    except OSError:
+        print("Bookmark indexing deferred to vault reconciliation", flush=True)
 
 
 def drain(root: Path, store: Path, client: OpenAI) -> dict:
@@ -91,6 +104,7 @@ def drain(root: Path, store: Path, client: OpenAI) -> dict:
                     text,
                     provenance={"x_post_id": key, "scope": coverage},
                 )
+                notify_index(key)
             atomic_write(receipt, b"saved", None)
         except Exception as exc:  # noqa: BLE001 - preserve one failed item without blocking its peers
             print(f"Bookmark deferred ({type(exc).__name__})", flush=True)

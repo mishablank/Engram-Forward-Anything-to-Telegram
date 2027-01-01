@@ -1,4 +1,7 @@
+import asyncio
 import json
+import socket
+import tempfile
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -6,9 +9,11 @@ import httpx
 import pytest
 
 from engram import bookmark_job as job
-from engram import bookmarks, recovery, x_auth
+from engram import bookmarks, bot, recovery, x_auth
+from engram.config import Config
 from engram.embeddings import SemanticIndex
 from tests.test_bookmarks import ITEM, URL
+from tests.test_embeddings import StubEmbedder
 
 KEY = URL.rsplit("/", 1)[-1]
 ROW = {
@@ -114,13 +119,75 @@ def test_resume_after_note_write_before_archive(setup, monkeypatch):
     vault, store, review = setup
     with feed(ROW) as client:
         bookmarks.collect(client, "42", set(), store, public_only=True)
+    notify = Mock()
+    monkeypatch.setattr(job, "notify_index", notify)
     with monkeypatch.context() as ctx:
         ctx.setattr(recovery, "save", Mock(side_effect=OSError()))
         assert job.drain(vault, store, Mock())["failed"] == 1
+    notify.assert_not_called()
     assert not job.drain(vault, store, Mock())["failed"]
+    notify.assert_called_once_with(KEY)
     assert len(list((vault / "Raw/Recovered").glob("*.json"))) == 1
     assert len(list(vault.rglob("X bookmark*.md"))) == 1
     review.assert_called_once()
+
+
+async def test_live_bookmark_index_without_rescan(setup, monkeypatch):
+    vault, store, review = setup
+    # Keep the Unix socket path short even on macOS.
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        state_dir = Path(folder).resolve()
+        (state_dir / "cloud-ready.json").touch()
+        monkeypatch.setenv("ENGRAM_STATE_DIR", str(state_dir))
+        embedder = StubEmbedder()
+        monkeypatch.setattr(bot, "OpenAIEmbedder", lambda **kwargs: embedder)
+        config = Config("123:test", "test", "test", {42}, vault)
+        state = bot.BotState(config, state_dir=state_dir, anthropic=Mock())
+        index = state._semantic_index
+        state.refresh_vault()
+        monkeypatch.setattr(index, "refresh", Mock(side_effect=AssertionError))
+        endpoint = state_dir / "bookmarks.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as stale:
+            stale.bind(str(endpoint))
+        try:
+            await bot.start_workers(state, Mock())
+            await asyncio.sleep(0)
+            assert endpoint.stat().st_mode & 0o777 == 0o600
+            link = vault / "Reading/X bookmark 123.md"
+            link.symlink_to(vault / "index.md")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                for invalid in (b"../escape", b"9" * 21, b"123"):
+                    sender.sendto(invalid, str(endpoint))
+            await asyncio.sleep(0.02)
+            assert not state.wiki_ready.is_set()
+            link.unlink()
+            with feed(ROW | {"text": "Orchids in winter."}) as client:
+                bookmarks.collect(client, "42", set(), store, public_only=True)
+            assert job.drain(vault, store, Mock())["new"] == 1
+            path = vault / "Reading" / f"X bookmark {KEY}.md"
+            async with asyncio.timeout(3):
+                while not index.search_passages("Orchids winter"):
+                    await asyncio.sleep(0.01)
+            assert index.nearest(ITEM["summary"], 1)[0].path == path
+            source = f"https://x.com/i/web/status/{KEY}"
+            assert state._vault_index.find_by_url(source) == path
+            assert state.wiki_ready.is_set()
+            assert not job.drain(vault, store, Mock())["new"]
+            index.refresh.assert_not_called()
+            review.assert_called_once()
+        finally:
+            await bot.stop_workers(state)
+            state.journal.db.close()
+        assert not endpoint.exists()
+
+
+def test_offline_bot_does_not_block_import(setup, monkeypatch):
+    vault, store, _ = setup
+    monkeypatch.setenv("ENGRAM_STATE_DIR", str(store))
+    with feed(ROW) as client:
+        bookmarks.collect(client, "42", set(), store, public_only=True)
+    assert job.drain(vault, store, Mock()) == {"new": 1, "held": 0, "failed": 0}
+    assert (store / f"{KEY}.done").read_text() == "saved"
 
 
 def test_unsafe_content_never_published(setup):

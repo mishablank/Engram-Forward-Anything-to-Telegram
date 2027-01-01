@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import tempfile
 import time
@@ -1502,6 +1503,31 @@ async def _synthesis_worker(state: BotState) -> None:
             log.exception("Background wiki maintenance failed")
 
 
+async def _bookmark_worker(state: BotState, endpoint: Path) -> None:
+    # The cloud runner holds the exclusive state lock. Remove sockets left by a crash.
+    loop = asyncio.get_running_loop()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+            if endpoint.is_socket() and not endpoint.is_symlink():
+                endpoint.unlink()
+            listener.bind(str(endpoint))
+            try:
+                endpoint.chmod(0o600)
+                listener.setblocking(False)
+                while True:
+                    key = await loop.sock_recv(listener, 21)
+                    if not re.fullmatch(rb"[0-9]{1,20}", key):
+                        continue
+                    path = state.config.base_dir / "Reading" / f"X bookmark {key.decode()}.md"
+                    async with state.writer:
+                        if path.is_file() and path.resolve() == path:
+                            state.changed(path)
+            finally:
+                endpoint.unlink(missing_ok=True)
+    except OSError:
+        log.exception("Bookmark notifications unavailable, using vault reconciliation")
+
+
 async def _index_worker(state: BotState) -> None:
     while True:
         try:
@@ -1526,7 +1552,10 @@ async def _index_worker(state: BotState) -> None:
             state.index_ready.clear()
             paths, state.dirty = state.dirty, set()
             if paths:
+                started = time.monotonic()
                 await asyncio.to_thread(state._semantic_index.update, paths)
+                if any(path.name.startswith("X bookmark ") for path in paths):
+                    log.info("Bookmark index batch completed in %.3fs", time.monotonic() - started)
             elif state._semantic_index.enabled:
                 await asyncio.to_thread(state._semantic_index.refresh)
         except Exception:
@@ -1544,6 +1573,9 @@ async def start_workers(state: BotState, tg: Bot) -> None:
     ):
         state.receipts.put_nowait(job["token"])
     state.workers = [asyncio.create_task(_capture_worker(state, tg)) for _ in range(3)]
+    if state._state_dir and (state._state_dir / "cloud-ready.json").is_file():
+        endpoint = state._state_dir / "bookmarks.sock"
+        state.workers.append(asyncio.create_task(_bookmark_worker(state, endpoint)))
     if os.environ.get("ENGRAM_RESPONSE_SHEET"):
         from .forms import poll
 
