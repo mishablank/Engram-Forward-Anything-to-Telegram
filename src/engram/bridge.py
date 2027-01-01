@@ -142,6 +142,23 @@ def _raise_scan_error(error: OSError) -> None:
     raise error
 
 
+def _rescan_delay(state: Path, code: int) -> int:
+    if code == 0:
+        return 2
+    if code == 2:
+        try:
+            errors = (state / "last-error.txt").read_bytes()
+        except OSError:
+            return 30
+        if re.fullmatch(
+            rb"(?:Failed \[[^\n]+\]: The source file [^\n]+\n"
+            rb"has been modified during synchronization\. +Transfer aborted\.\n?)+",
+            errors,
+        ):
+            return 2
+    return 30
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, required=True)
@@ -186,7 +203,7 @@ def main() -> None:
         tmp.replace(state / "status.json")
         if args.once:
             raise SystemExit(code)
-        time.sleep(2 if code == 0 else 30)
+        time.sleep(_rescan_delay(state, code))
 
 
 if __name__ == "__main__":

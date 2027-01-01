@@ -191,3 +191,18 @@ def test_bridge_skips_only_verified_idle_cycles_and_reconciles_periodically(tmp_
             bridge.main()
     finally:
         os.umask(old)
+
+
+def test_second_race_uses_short_delay_without_masking_other_errors(tmp_path):
+    error = tmp_path / "last-error.txt"
+    race = (
+        b"Failed [index.md]: The source file /vault/index.md\n"
+        b"has been modified during synchronization.  Transfer aborted.\n"
+    )
+    error.write_bytes(race * 2)
+    assert bridge._rescan_delay(tmp_path, 2) == 2
+    assert bridge._rescan_delay(tmp_path, 1) == 30
+    error.write_bytes(race + b"Failed [other.md]: Disk full\n")
+    assert bridge._rescan_delay(tmp_path, 2) == 30
+    error.unlink()
+    assert bridge._rescan_delay(tmp_path, 2) == 30
