@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly X bookmark review on Sunday at 18:00 Istanbul time
+
+[Timer]
+OnCalendar=Sun *-*-* 18:00:00 Europe/Istanbul
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

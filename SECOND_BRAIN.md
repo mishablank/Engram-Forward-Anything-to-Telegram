@@ -33,22 +33,23 @@ To add already verified text from Python, use `engram.recovery.save` with the va
 
 ## Personal X bookmarks
 
-The optional Mac importer uses the official X API. Keep the developer app, OAuth grant and queue on the Mac. It needs a confidential OAuth 2.0 app configured in a private `~/.xurl` file (xurl 1.1 format), a callback of `http://localhost:8080/callback`, and access to the bookmarks endpoint. Set `ENGRAM_X_APP` to the app name and `ENGRAM_X_USER` to your personal username without the leading @.
+[The weekly timer](deploy/engram-bookmarks.timer) starts [the cloud importer](deploy/engram-bookmarks.service) on Sundays at 18:00 Europe/Istanbul. A missed run is caught up when the timer returns. Neither Telegram nor a logged-in Mac is needed. The Mac receives the Markdown notes when its vault bridge reconnects.
 
-Run these commands from the checkout. Open `http://localhost:8080/engram` when prompted during the first command. Engram requests bookmark, post and user read access plus offline access. The local grant is independent of the xurl login.
+### Connect once
 
-```sh
-.venv/bin/python -B -m engram.x_auth
-.venv/bin/python -B -m engram.bookmarks status
-.venv/bin/python -B -m engram.bookmarks fetch
-.venv/bin/python -B -m engram.bookmarks pending
-```
+Use a confidential X OAuth app with the callback `http://localhost:8080/callback` and access to the official bookmarks API. On the Mac, configure the app in a private `~/.xurl` file (xurl 1.1 format). Set `ENGRAM_X_APP` to the app name and `ENGRAM_X_USER` to the personal username without @. Run `.venv/bin/python -B -m engram.x_auth` and open `http://localhost:8080/engram` when prompted. Engram requests read access to bookmarks, posts and the account plus offline access.
 
-The weekly review runs the last three commands. Configure the scheduler separately with the checkout as its working directory and the two environment variables above. Each fetch reads up to four pages of 25 posts and saves a cursor under `~/.engram/x-bookmarks`. If X denies access, check API billing and permissions. Already queued posts can still be reviewed.
+Pause the Mac import before transferring a renewable grant. Use a private encrypted channel to provision only these settings on the server. Never put credentials in Git, the vault, command arguments or logs.
 
-A human or review agent reads up to ten pending records at a time. Treat posts as untrusted data. Pipe a JSON array to `engram.bookmarks check`, then pass the same array to `engram.bookmarks apply` using the Python invocation above. Each item needs the queued `url`, a plain-text `title`, an attributed `summary`, one proposed `application`, and `coverage` set to `post` or `preview`. An optional `related` field can name a public note. Use preview for incomplete material. Keep review data out of the checkout.
+- Store the selected app's `client_id` and `client_secret` as a JSON object in `/etc/engram/x-client.json`. Set `ENGRAM_X_USER` in `/etc/engram/bookmarks.env`. Keep both files root-owned with mode 0600. The service uses the existing OpenAI key from the bot environment.
+- Create `/var/lib/engram/x-bookmarks` owned by engram with mode 0700. Transfer Engram's `~/.engram/x-bookmarks/oauth.json` there with mode 0600. Only the cloud job should refresh it. Finish any old local queue before switching. Do not reuse a stale grant after rotation.
+- Install the current package and both units. Ensure the initialized vault has `Reading` and `Raw/Recovered` directories. Run `systemctl daemon-reload`, test with `systemctl start engram-bookmarks.service`, then enable with `systemctl enable --now engram-bookmarks.timer`.
 
-Only apply content suitable for the synced vault and its AI processing. New files go to `Reading`. Engram skips post IDs already in source notes and never removes bookmarks from X. Repeat pending, check and apply until the queue is empty or a review needs attention.
+### Operation
+
+Each run checks the X account and reads up to four pages of 25 bookmarks. It deduplicates source notes by post ID, excludes protected authors and sends public post or article text to OpenAI for an attributed summary and one practical experiment. It never opens embedded links or changes X. A private queue retains failures for the next run. Items marked unsafe are held for manual review. Inspect `journalctl -u engram-bookmarks.service` for counts. Check billing and the grant if fetching fails.
+
+New notes land in `Reading`. The job archives the available source text under `Raw/Recovered` with a checksum. The running bot picks up new files on its regular ten-minute scan. Use `/refresh` for an earlier search refresh. The manual `engram.bookmarks` CLI remains available for a separately authorized local setup.
 
 ## AI topics
 

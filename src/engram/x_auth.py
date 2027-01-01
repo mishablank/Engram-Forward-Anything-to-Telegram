@@ -19,12 +19,16 @@ from .journal import atomic_write, read_current
 
 SCOPES = {"bookmark.read", "tweet.read", "users.read", "offline.access"}
 CALLBACK = "http://localhost:8080/callback"
-STORE = Path.home() / ".engram" / "x-bookmarks"
+STORE = Path(os.environ.get("ENGRAM_X_STORE", Path.home() / ".engram" / "x-bookmarks"))
 GRANT = STORE / "oauth.json"
 
 
 def credentials() -> tuple[str, str]:
     """Read only the app settings from xurl 1.1's simple, unquoted YAML layout."""
+    if "ENGRAM_X_STORE" in os.environ:
+        path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "x-client.json"
+        settings = json.loads(path.read_bytes())
+        return settings["client_id"], settings["client_secret"]
     app = os.environ["ENGRAM_X_APP"]
     path = Path.home() / ".xurl"
     if path.is_symlink() or path.stat().st_mode & 0o077:

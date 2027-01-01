@@ -104,14 +104,23 @@ def publish(root: Path, items: list[dict], *, apply: bool) -> dict:
     }
 
 
-def collect(client: httpx.Client, user: str, ids: set[str], store: Path) -> dict:
+def collect(
+    client: httpx.Client,
+    user: str,
+    ids: set[str],
+    store: Path,
+    *,
+    public_only: bool = False,
+) -> dict:
     """Checkpoint pages only after their unseen posts are safely queued."""
     cursor = store / "cursor.json"
     before = read_current(cursor)
     token = json.loads(before)["next"] if before else None
-    queued = scanned = run = 0
+    queued = scanned = run = protected = 0
     for _ in range(4):
         params = {"max_results": 25, "tweet.fields": "created_at,author_id,article"}
+        if public_only:
+            params.update({"expansions": "author_id", "user.fields": "protected"})
         if token:
             params["pagination_token"] = token
         page = x_auth.request(client, f"users/{user}/bookmarks", params)
@@ -122,6 +131,10 @@ def collect(client: httpx.Client, user: str, ids: set[str], store: Path) -> dict
         rows = page.get("data", [])
         if len(rows) != page["meta"]["result_count"]:
             raise ValueError("Incomplete X page")
+        authors = {
+            u["id"]: u.get("protected")
+            for u in page.get("includes", {}).get("users", [])
+        }
         for row in rows:
             key = row["id"]
             if not re.fullmatch(r"[0-9]{1,20}", key):
@@ -130,7 +143,16 @@ def collect(client: httpx.Client, user: str, ids: set[str], store: Path) -> dict
             run = run + 1 if key in ids else 0
             file = store / f"{key}.json"
             if key not in ids and not file.exists():
+                if public_only:
+                    private = authors.get(row.get("author_id"))
+                    if private is True:
+                        protected += 1
+                        continue
+                    if private is not False:
+                        raise ValueError("Cannot verify X author visibility")
                 record = {"url": f"https://x.com/i/web/status/{key}", "post": row}
+                if public_only:
+                    record["public"] = True
                 atomic_write(
                     file, json.dumps(record, ensure_ascii=False).encode(), None
                 )
@@ -143,7 +165,10 @@ def collect(client: httpx.Client, user: str, ids: set[str], store: Path) -> dict
         before = after
         if not token:
             break
-    return {"read": scanned, "queued": queued, "more": bool(token)}
+    result = {"read": scanned, "queued": queued, "more": bool(token)}
+    if public_only:
+        result["protected"] = protected
+    return result
 
 
 def pending(store: Path, ids: set[str]) -> dict[str, dict]:
