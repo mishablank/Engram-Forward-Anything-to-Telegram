@@ -33,7 +33,7 @@ To add already verified text from Python, use `engram.recovery.save` with the va
 
 ## Personal X bookmarks
 
-[The weekly timer](deploy/engram-bookmarks.timer) starts [the cloud importer](deploy/engram-bookmarks.service) on Sundays at 18:00 Europe/Istanbul. A missed run is caught up when the timer returns. Neither Telegram nor a logged-in Mac is needed. The Mac receives the Markdown notes when its vault bridge reconnects.
+[The cloud timer](deploy/engram-bookmarks.timer) starts [the importer](deploy/engram-bookmarks.service) every 30 seconds. Runs never overlap. A missed run is caught up when the timer returns. Neither Telegram nor a logged-in Mac is needed. The Mac receives the Markdown notes when its vault bridge reconnects.
 
 ### Connect once
 
@@ -47,7 +47,9 @@ Pause the Mac import before transferring a renewable grant. Use a private encryp
 
 ### Operation
 
-Each run checks the X account and reads up to four pages of 25 bookmarks. It deduplicates source notes by post ID, excludes protected authors and sends public post or article text to OpenAI for an attributed summary and one practical experiment. It never opens embedded links or changes X. A private queue retains failures for the next run. Items marked unsafe are held for manual review. Inspect `journalctl -u engram-bookmarks.service` for counts. Check billing and the grant if fetching fails.
+Engram verifies the account on first use and whenever the grant or configured username changes. Idle checks read only the latest bookmark without author expansions. A changed post ID, unfinished pagination or a six-hour catch-up triggers up to four pages of six posts per run. A private cursor resumes larger bursts. [X pricing](https://docs.x.com/x-api/getting-started/pricing) normally deduplicates repeated reads within a UTC day. Check actual charges and set a spending limit in the X developer console.
+
+Engram deduplicates source notes by post ID, excludes protected authors and sends public post or article text to OpenAI for an attributed summary and one practical experiment. It never opens embedded links or changes X. X failures pause requests for 15 minutes. Failed reviews retry separately from the private queue after 15 minutes, doubling the delay up to one day. Items marked unsafe are held for manual review. Inspect `journalctl -u engram-bookmarks.service` for counts. Check billing and the grant if fetching fails.
 
 New notes land in `Reading`. After archiving the original text under `Raw/Recovered` with a checksum, the job sends the numeric post ID to the cloud bot over a private Unix socket in `ENGRAM_STATE_DIR`. The bot queues the note for immediate semantic search, full-text search and synthesis. The importer has no write access to the search database. Startup and ten-minute scans recover missed notifications. The manual `engram.bookmarks` CLI remains available for a separately authorized local setup.
 

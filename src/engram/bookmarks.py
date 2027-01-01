@@ -111,6 +111,7 @@ def collect(
     store: Path,
     *,
     public_only: bool = False,
+    page_size: int = 25,
 ) -> dict:
     """Checkpoint pages only after their unseen posts are safely queued."""
     cursor = store / "cursor.json"
@@ -118,7 +119,7 @@ def collect(
     token = json.loads(before)["next"] if before else None
     queued = scanned = run = protected = 0
     for _ in range(4):
-        params = {"max_results": 25, "tweet.fields": "created_at,author_id,article"}
+        params = {"max_results": page_size, "tweet.fields": "created_at,author_id,article"}
         if public_only:
             params.update({"expansions": "author_id", "user.fields": "protected"})
         if token:

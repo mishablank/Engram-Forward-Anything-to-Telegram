@@ -46,8 +46,16 @@ def setup(tmp_path: Path, monkeypatch):
     return vault, store, review
 
 
-def feed(*rows: dict, protected: bool = False) -> httpx.Client:
+def feed(*rows: dict, protected: bool = False, calls=None) -> httpx.Client:
     def respond(req: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append(int(req.url.params["max_results"]))
+        if req.url.params["max_results"] == "1":
+            assert "expansions" not in req.url.params
+            return httpx.Response(
+                200,
+                json={"data": list(rows[:1]), "meta": {"result_count": int(bool(rows))}},
+            )
         assert req.url.params["expansions"] == "author_id"
         assert "protected" in req.url.params["user.fields"]
         return httpx.Response(
@@ -209,21 +217,109 @@ def test_cloud_credentials_are_scoped(tmp_path: Path, monkeypatch):
     assert x_auth.credentials() == ("app", "mock")
 
 
-def test_service_replay_and_fetch_failure(setup, monkeypatch):
+@pytest.fixture
+def polling(setup, monkeypatch):
     vault, store, review = setup
     store.chmod(0o700)
-    monkeypatch.setattr(x_auth, "identify", lambda _: "42")
+    grant = store / "oauth.json"
+    grant.write_text("{}")
+    monkeypatch.setattr(x_auth, "GRANT", grant)
+    monkeypatch.setenv("ENGRAM_X_USER", "personal")
+    monkeypatch.setattr(x_auth, "identify", Mock(return_value="42"))
+    return vault, store, review
+
+
+def test_idle_probe_and_burst(polling, monkeypatch):
+    vault, store, review = polling
+    calls = []
+    rows = [ROW]
+    monkeypatch.setattr(x_auth, "session", lambda: feed(*rows, calls=calls))
+    assert job.run(vault, store, Mock())["new"] == 1
+    with monkeypatch.context() as ctx:
+        ctx.setattr(bookmarks, "known", Mock(side_effect=AssertionError))
+        assert job.run(vault, store, Mock())["unchanged"]
+    assert calls == [1, 6, 1]
+    x_auth.identify.assert_called_once()
+    rows[:0] = [ROW | {"id": "124"}, ROW | {"id": "123"}]
+    assert job.run(vault, store, Mock())["new"] == 2
+    assert job.run(vault, store, Mock())["unchanged"]
+    assert review.call_count == 3
+    assert len(list(vault.rglob("X bookmark*.md"))) == 3
+    monkeypatch.setenv("ENGRAM_X_USER", "different")
+    x_auth.identify.side_effect = ValueError("Wrong account")
+    assert job.run(vault, store, Mock())["fetch_failed"]
+    assert job.run(vault, store, Mock())["backoff"]
+    assert x_auth.identify.call_count == 2
+
+
+def test_unchanged_head_reconciles_and_resumes(polling, monkeypatch):
+    vault, store, _ = polling
+    calls = []
+    rows = [ROW]
+    monkeypatch.setattr(x_auth, "session", lambda: feed(*rows, calls=calls))
+    assert job.run(vault, store, Mock())["new"] == 1
+    rows.append(ROW | {"id": "123"})
+    assert job.run(vault, store, Mock())["unchanged"]
+    now = job.time.time()
+    monkeypatch.setattr(job.time, "time", lambda: now + 21601)
+    assert job.run(vault, store, Mock())["new"] == 1
+    (store / "cursor.json").write_text(json.dumps({"next": "more"}))
+    assert job.run(vault, store, Mock())["queued"] == 0
+    assert calls[-1] == 6
+    assert job.run(vault, store, Mock())["queued"] == 0
+    assert calls[-2:] == [1, 6]
+
+
+def test_service_replay_and_fetch_failure(polling, monkeypatch):
+    vault, store, review = polling
     monkeypatch.setattr(x_auth, "session", lambda: feed(ROW))
     review.side_effect = RuntimeError("unavailable")
     assert job.run(vault, store, Mock())["failed"] == 1
     review.side_effect = None
+    assert not job.run(vault, store, Mock())["new"]
+    now = job.time.time()
+    monkeypatch.setattr(job.time, "time", lambda: now + 901)
     with monkeypatch.context() as ctx:
         ctx.setattr(x_auth, "session", Mock(side_effect=RuntimeError("denied")))
         result = job.run(vault, store, Mock())
         assert result["fetch_failed"] and result["new"] == 1
+    monkeypatch.setattr(job.time, "time", lambda: now + 1802)
     result = job.run(vault, store, Mock())
-    assert result["read"] == 1 and not result["new"] and not result["queued"]
+    assert result["read"] == 2 and not result["new"] and not result["queued"]
     assert review.call_count == 2
+
+
+def test_rotate_grant_and_handle_empty_feed(polling, monkeypatch):
+    vault, store, review = polling
+    calls = []
+    monkeypatch.setattr(x_auth, "session", lambda: feed(calls=calls))
+    assert not job.run(vault, store, Mock())["new"]
+    assert job.run(vault, store, Mock())["unchanged"]
+    new_grant = store / "replacement"
+    new_grant.write_text("{}")
+    new_grant.replace(x_auth.GRANT)
+    x_auth.identify.side_effect = ValueError("Wrong owner")
+    assert job.run(vault, store, Mock())["fetch_failed"]
+    assert calls == [1, 6, 1]
+    review.assert_not_called()
+
+
+def test_failed_review_backs_off_without_delaying_new_posts(polling, monkeypatch):
+    vault, store, review = polling
+    rows = [ROW]
+    monkeypatch.setattr(x_auth, "session", lambda: feed(*rows))
+    review.side_effect = RuntimeError("down")
+    assert job.run(vault, store, Mock())["failed"] == 1
+    retry = store / f"{KEY}.retry"
+    assert retry.read_text() == "900"
+    now = job.time.time()
+    monkeypatch.setattr(job.time, "time", lambda: now + 901)
+    assert job.run(vault, store, Mock())["failed"] == 1
+    assert retry.read_text() == "1800"
+    rows.insert(0, ROW | {"id": "123"})
+    review.side_effect = None
+    assert job.run(vault, store, Mock())["new"] == 1
+    assert (store / "123.done").exists() and not (store / f"{KEY}.done").exists()
 
 
 def test_no_second_runner_or_insecure_queue(setup):

@@ -1,9 +1,9 @@
 [Unit]
-Description=Weekly X bookmark review on Sunday at 18:00 Istanbul time
+Description=Check for new X bookmarks every 30 seconds
 
 [Timer]
-OnCalendar=Sun *-*-* 18:00:00 Europe/Istanbul
-AccuracySec=1min
+OnCalendar=*-*-* *:*:00,30
+AccuracySec=1s
 Persistent=true
 
 [Install]
