@@ -432,18 +432,35 @@ def maintain(
     groups, inbound, missing = _graph(notes, entities, sources)
     for path in sorted(sources):
         _store(root, "Notes", _json({"note": path.as_posix(), "markdown": notes[path]}), ".json")
-    topics = {Path("Synthesis") / f"{p.stem} synthesis.md": p for p in sorted(entities)}
+    # Keep the existing page with its original entity when two folders share a title.
+    grouped = defaultdict(list)
+    for p in sorted(entities):
+        grouped[p.stem.casefold()].append(p)
+    destinations = {}
+    labels = {}
+    for p in sorted(entities):
+        label = p.stem
+        default = Path("Synthesis") / f"{label} synthesis.md"
+        if len(grouped[label.casefold()]) > 1:
+            header = notes.get(default, "").splitlines()[:2]
+            label = f"{p.stem} ({p.parent.name})"
+            if not any(line.startswith("Derived from ") and line.endswith(_link(p) + ".")
+                       for line in header):
+                default = Path("Synthesis") / f"{label} synthesis.md"
+        destinations[p] = default
+        labels[p] = label
+    topics = {dest: p for p, dest in destinations.items()}
     if len(topics) != len(entities):
         raise Conflict
     by_folder = defaultdict(set)
     hints = {p: {} for p in sources}
-    entity_paths = {p.stem: p for p in entities}
+    entity_paths = {labels[p]: p for p in entities}
     for src in sources:
         by_folder[src.parts[0] if len(src.parts) > 1 else "Other"].add(src)
     for entity in sorted(entities):
         observations = _read_observations(notes[entity])
         for src in groups[entity]:
-            hints[src][entity.stem] = " ".join(
+            hints[src][labels[entity]] = " ".join(
                 obs for obs, ref in observations
                 if ref.split("|")[0].casefold() in {
                     src.stem.casefold(),
@@ -568,7 +585,7 @@ def maintain(
             item += f" {marker}"
         if p in entities:
             item += " · 1 source" if len(groups[p]) == 1 else f" · {len(groups[p])} sources"
-            summary = Path("Synthesis") / f"{p.stem} synthesis.md"
+            summary = destinations[p]
             if summary in notes:
                 item += f" · {_link(summary, at_root=True)}"
         folders[p.parent.as_posix()].append(item)

@@ -543,3 +543,22 @@ async def test_deferred_overview_runs_after_quiet_period(tmp_path, monkeypatch):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_duplicate_entities_keep_distinct_evidence_and_existing_links(tmp_path, monkeypatch):
+    example(tmp_path)
+    gen = MagicMock(side_effect=[json.dumps(response()), '{"supported":[1]}'] * 5)
+    monkeypatch.setattr(wiki, "complete", gen)
+    wiki.maintain(tmp_path, MagicMock())
+    original = tmp_path / "Synthesis/Orchid synthesis.md"
+    old = original.read_bytes()
+    entity = (tmp_path / "Projects/Orchid.md").read_text()
+    put(tmp_path / "Concepts/Orchid.md", entity.replace("project", "concept"))
+    put(tmp_path / "Projects/Lily.md", entity.replace("Orchid", "Lily"))
+    wiki.maintain(tmp_path, MagicMock())
+    assert original.read_bytes() == old
+    assert (tmp_path / "Synthesis/Lily synthesis.md").exists()
+    new = tmp_path / "Synthesis/Orchid (Concepts) synthesis.md"
+    assert "[[Concepts/Orchid|Orchid]]" in new.read_text()
+    assert "Orchid (Concepts) synthesis" in (tmp_path / "index.md").read_text()
+    assert wiki.maintain(tmp_path, MagicMock())["written"] == 0

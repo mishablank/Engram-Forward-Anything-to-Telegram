@@ -8,15 +8,18 @@ import os
 import re
 import socket
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
-from openai import OpenAI
+from typing import TYPE_CHECKING
 
-from . import bookmark_alerts, bookmarks, recovery, x_auth
+from . import bookmarks, x_auth
 from .journal import atomic_write, read_current
-from .openai_capture import complete
 from .vault import _extract_urls
+
+if TYPE_CHECKING:
+    from openai import OpenAI
 
 RETRY_SECONDS = 900
 RECHECK_SECONDS = 6 * 3600
@@ -74,7 +77,7 @@ def notify_index(key: str) -> None:
         print("Bookmark indexing deferred to vault reconciliation", flush=True)
 
 
-def drain(root: Path, store: Path, client: OpenAI, *, scheduled: bool = False) -> dict:
+def drain(root: Path, store: Path, client: OpenAI | None, *, scheduled: bool = False) -> dict:
     stats = {"new": 0, "failed": 0, "held": 0}
     skip = {
         p.stem for p in store.glob("*.done") if read_current(p) in (b"saved", b"review")
@@ -86,6 +89,20 @@ def drain(root: Path, store: Path, client: OpenAI, *, scheduled: bool = False) -
     entries = bookmarks.pending(store, skip)
     if not entries:
         return stats
+    from openai import OpenAI
+
+    with (
+        OpenAI(api_key=os.environ["OPENAI_API_KEY"], timeout=45, max_retries=1)
+        if client is None else nullcontext(client)
+    ) as editor:
+        return _review(root, store, editor, scheduled, entries)
+
+
+def _review(root: Path, store: Path, client: OpenAI, scheduled: bool, entries: dict) -> dict:
+    from . import bookmark_alerts, recovery
+    from .openai_capture import complete
+
+    stats = {"new": 0, "failed": 0, "held": 0}
     ids = bookmarks.known(root)
     for key, entry in entries.items():
         receipt = store / f"{key}.done"
@@ -219,7 +236,7 @@ def poll(root: Path, store: Path) -> dict:
     return result
 
 
-def run(root: Path, store: Path, editor: OpenAI) -> dict:
+def run(root: Path, store: Path, editor: OpenAI | None) -> dict:
     if store.resolve() != store or store.is_relative_to(root.resolve()):
         raise ValueError("Use a separate private bookmark directory")
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -245,6 +262,8 @@ def run(root: Path, store: Path, editor: OpenAI) -> dict:
 
 
 def report_delay(store: Path) -> None:
+    from . import bookmark_alerts
+
     # One notification per outage, even across restarts and repeated retries.
     marker = store / "delay"
     if not marker.exists():
@@ -261,10 +280,7 @@ def main() -> None:
         "PRIVATE_FOLDERS", ""
     ).split(","):
         raise SystemExit("Check bookmark store and vault permissions")
-    with OpenAI(
-        api_key=os.environ["OPENAI_API_KEY"], timeout=45, max_retries=1
-    ) as client:
-        result = run(root, x_auth.STORE, client)
+    result = run(root, x_auth.STORE, None)
     print(json.dumps(result), flush=True)
     if result.get("fetch_failed") or result["failed"]:
         raise SystemExit(1)

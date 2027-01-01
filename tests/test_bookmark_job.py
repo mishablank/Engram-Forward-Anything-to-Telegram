@@ -10,7 +10,7 @@ import pytest
 
 from engram import bookmark_alerts as alerts
 from engram import bookmark_job as job
-from engram import bookmarks, bot, recovery, x_auth
+from engram import bookmarks, bot, openai_capture, recovery, x_auth
 from engram.config import Config
 from engram.embeddings import SemanticIndex
 from tests.test_bookmarks import ITEM, URL
@@ -44,7 +44,7 @@ def setup(tmp_path: Path, monkeypatch):
             }
         )
     )
-    monkeypatch.setattr(job, "complete", review)
+    monkeypatch.setattr(openai_capture, "complete", review)
     return vault, store, review
 
 
@@ -455,3 +455,22 @@ def test_no_second_runner_or_insecure_queue(setup):
         fcntl.flock(lock, fcntl.LOCK_EX)
         with pytest.raises(BlockingIOError):
             job.run(vault, store, Mock())
+
+
+def test_no_work_poll_does_not_load_ai_or_telegram(tmp_path: Path):
+    import subprocess
+    import sys
+
+    check = """
+import os, sys
+from pathlib import Path
+from engram import bookmark_job as job
+root = Path(sys.argv[1])
+os.environ["BASE_DIR"] = str(root / "vault")
+os.environ["ENGRAM_X_STORE"] = str(root / "queue")
+job.x_auth.STORE = root / "queue"
+job.poll = lambda *args: {"unchanged": True}
+job.main()
+assert not {"openai", "telegram", "anthropic"}.intersection(sys.modules)
+"""
+    subprocess.run([sys.executable, "-B", "-c", check, str(tmp_path)], check=True)
