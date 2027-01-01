@@ -20,6 +20,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from openai import OpenAI, OpenAIError
 
 from . import claims as attribution
+from . import inbox
 from .config import Config, load_config
 from .entities import _read_observations
 from .journal import Conflict, atomic_write, read_current
@@ -427,7 +428,12 @@ def maintain(
         observations = _read_observations(notes[entity])
         for src in groups[entity]:
             hints[src][entity.stem] = " ".join(
-                obs for obs, ref in observations if ref.casefold() == src.stem.casefold()
+                obs for obs, ref in observations
+                if ref.split("|")[0].casefold() in {
+                    src.stem.casefold(),
+                    src.with_suffix("").as_posix().casefold(),
+                    src.as_posix().casefold(),
+                }
             )
     sourced = set().union(*groups.values())
     for folder, refs in by_folder.items():
@@ -495,13 +501,15 @@ def maintain(
             )
         if "## Conflicting evidence" in notes.get(dest, ""):
             conflicts.append(_link(dest))
+    if changed:
+        _, _, missing = _graph(notes, entities, sources)
     stats["written"] = len(changed)
     stats.update(
         notes=len(notes), sources=len(sources), entities=len(entities), conflicts=len(conflicts)
     )
     orphaned = sorted((entities | sources) - inbound)
     stale = sorted(p for p in sources if _old(notes[p]))
-    pending = sorted(p for p in sources if re.search(r"^review: pending", notes[p], re.MULTILINE))
+    pending = sorted(p for p in sources if inbox.is_pending(notes[p]))
     stats.update(
         orphans=len(orphaned), missing=len(missing), stale=len(stale), pending=len(pending)
     )
@@ -514,7 +522,10 @@ def maintain(
             "Unresolved or ambiguous links",
             [item.replace("\u2014", "–") for item in sorted(missing)],
         ),
-        _section("Captures awaiting review", [_link(p) for p in pending]),
+        _section(
+            "Captures awaiting review",
+            [_link(p) + (f" · {why}" if (why := inbox.reason(notes[p])) else "") for p in pending],
+        ),
         _section("Notes without an entity", [_link(p) for p in sorted(sources - sourced)]),
         _section("No incoming links outside the generated wiki", [_link(p) for p in orphaned]),
         _section(

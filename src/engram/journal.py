@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import secrets
 import sqlite3
 import tempfile
 import time
+from collections import defaultdict
 from pathlib import Path
 
-from .vault import is_available
+from .vault import excluded, is_available
 
 
 class Conflict(Exception):
@@ -51,6 +55,14 @@ def atomic_write(path: Path, data: bytes, expected: bytes | None) -> None:
             tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def capture_id(data: bytes) -> str | None:
+    header, sep, _ = data.partition(b"\n---\n")
+    if not sep or not header.startswith(b"---\n"):
+        return None
+    match = re.search(rb"^engram-id: ([0-9a-f]{64})$", header, re.MULTILINE)
+    return match[1].decode() if match else None
 
 
 class Journal:
@@ -100,7 +112,9 @@ class Journal:
                 self.db.execute("INSERT INTO identity VALUES (?,?)", expected)
 
     def operation(self, token: str) -> sqlite3.Row | None:
-        return self.db.execute("SELECT * FROM operations WHERE token=?", (token,)).fetchone()
+        return self.db.execute(
+            "SELECT * FROM operations WHERE token=?", (token,)
+        ).fetchone()
 
     def recent_original(self, source: str) -> sqlite3.Row | None:
         # OCR can wrap a sentence differently from the same text in a document.
@@ -143,7 +157,16 @@ class Journal:
         with self.db:
             self.db.execute(
                 "INSERT INTO operations VALUES (?,?,?,?,?,'writing',?,?,?)",
-                (token, chat, relative, before, after, time.time(), source, int(fallback)),
+                (
+                    token,
+                    chat,
+                    relative,
+                    before,
+                    after,
+                    time.time(),
+                    source,
+                    int(fallback),
+                ),
             )
         self.finish(token)
 
@@ -158,8 +181,116 @@ class Journal:
             if current != row["after"]:
                 atomic_write(path, row["after"], row["before"])
             with self.db:
-                self.db.execute("UPDATE operations SET status='saved' WHERE token=?", (token,))
+                self.db.execute(
+                    "UPDATE operations SET status='saved' WHERE token=?", (token,)
+                )
         return path
+
+    def relocate(
+        self, old: Path, new: Path, *, reviewed: tuple[bytes, bytes] | None = None
+    ) -> None:
+        """A move belongs to every version. Only an explicit review accepts new bytes."""
+        previous, current = self.relative(old), self.relative(new)
+        with self.db as db:
+            if previous != current:
+                if db.execute(
+                    "SELECT 1 FROM operations WHERE status='saved' AND path=?",
+                    (current,),
+                ).fetchone():
+                    raise Conflict
+                db.execute(
+                    "UPDATE operations SET path=? WHERE status='saved' AND path=?",
+                    (current, previous),
+                )
+            if reviewed is not None:
+                before, after = reviewed
+                db.execute(
+                    "UPDATE operations SET after=? WHERE status='saved' AND path=? AND after=?",
+                    (after, current, before),
+                )
+
+    def reconcile(
+        self, candidates: set[Path], ignore: tuple[str, ...]
+    ) -> dict[Path, Path]:
+        """Rebind missing captures only with unique, verifiable identity."""
+        missing = {}
+        occupied = set()
+        for row in self.db.execute(
+            "SELECT DISTINCT path FROM operations WHERE status='saved'"
+        ):
+            if not row["path"]:
+                continue
+            path = self.vault / row["path"]
+            if (
+                not path.is_relative_to(self.vault)
+                or ".." in path.parts
+                or excluded(path, self.vault, ignore)
+            ):
+                continue
+            if path.exists():
+                occupied.add(path)
+            else:
+                missing[path] = self.db.execute(
+                    "SELECT after FROM operations WHERE path=? AND status='saved' ORDER BY rowid DESC LIMIT 1",
+                    (row["path"],),
+                ).fetchone()[0]
+        if not missing:
+            return {}
+        keys = defaultdict(set)
+        for old, data in missing.items():
+            keys[hashlib.sha256(data).hexdigest()].add(old)
+            if identity := capture_id(data):
+                keys[identity].add(old)
+        # Pre-ID notes may have been edited since capture. Match only a checksum-verified edition.
+        folder = self.vault / "Raw/Notes"
+        if folder.resolve() == folder:
+            for snapshot in folder.glob("*.json"):
+                if snapshot.is_symlink() or not is_available(snapshot):
+                    continue
+                try:
+                    data = snapshot.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != snapshot.stem:
+                        continue
+                    record = json.loads(data)
+                    old = self.vault / record["note"]
+                    if old in missing and not capture_id(missing[old]):
+                        keys[
+                            hashlib.sha256(record["markdown"].encode()).hexdigest()
+                        ].add(old)
+                except (OSError, KeyError, AttributeError, ValueError, TypeError):
+                    continue
+        matches = defaultdict(set)
+        versions = {}
+        for path in candidates:
+            if excluded(path, self.vault, ignore):
+                continue
+            if not is_available(path) or path.resolve() != path:
+                return {}
+            raw = read_current(path)
+            if not raw:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            identity = capture_id(raw)
+            owners = keys.get(identity, set()) if identity else keys.get(digest, set())
+            if not owners:
+                continue
+            for owner in owners:
+                matches[owner].add(path)
+            if len(owners) == 1 and path not in occupied:
+                versions[path] = raw
+        moves = {}
+        for old, paths in matches.items():
+            if len(paths) != 1:
+                continue
+            new = next(iter(paths))
+            if (
+                new in versions
+                and not old.exists()
+                and read_current(new) == versions[new]
+            ):
+                self.relocate(old, new)
+                moves[old] = new
+        return moves
 
     def undo(self, chat: int, token: str | None = None) -> Path | None:
         row = self.db.execute(
@@ -178,7 +309,9 @@ class Journal:
         else:
             atomic_write(path, row["before"], row["after"])
         with self.db:
-            self.db.execute("UPDATE operations SET status='undone' WHERE token=?", (row["token"],))
+            self.db.execute(
+                "UPDATE operations SET status='undone' WHERE token=?", (row["token"],)
+            )
         return path
 
     def enqueue(
@@ -232,7 +365,9 @@ class Journal:
                 (time.time(),),
             ).fetchone()
             if row:
-                db.execute("UPDATE jobs SET status='running' WHERE token=?", (row["token"],))
+                db.execute(
+                    "UPDATE jobs SET status='running' WHERE token=?", (row["token"],)
+                )
         return row
 
     def schedule(

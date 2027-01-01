@@ -244,7 +244,9 @@ async def test_photo_metadata_reuse_requires_full_context(
     brief = dict(metadata(), related=[1])
     combined = reply(dict(brief, text=text))
     responses = [combined]
-    state._vault_index.titles = ["Orchid launch"]
+    state.config.base_dir.mkdir(exist_ok=True)
+    (state.config.base_dir / "Orchid launch.md").write_text("Pilot")
+    state.refresh_vault()
     if case == "large_vault":
         state._vault_index.titles += [f"Other {i}" for i in range(35)]
         responses = [reply(text), reply(brief)]

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from anthropic import Anthropic
 
-from .journal import atomic_write, read_current
+from .journal import atomic_write, capture_id, read_current
 from .merger import merge_note
 from .vault import FRONTMATTER_RE
 
@@ -35,6 +35,8 @@ class CapturedMessage:
     forwarded_at: datetime | None = None
     original_message_id: int | None = None
     review_pending: bool = False
+    review_reason: str = ""
+    capture_id: str = ""
 
 
 def extract_urls(text: str) -> list[str]:
@@ -97,8 +99,12 @@ def build_content(
         lines.append(f"forwarded-at: {msg.forwarded_at.isoformat(timespec='seconds')}")
     if msg.original_message_id is not None:
         lines.append(f"original-message-id: {msg.original_message_id}")
+    if msg.capture_id:
+        lines.append(f"engram-id: {msg.capture_id}")
     if msg.review_pending:
         lines.append("review: pending")
+        if msg.review_reason:
+            lines.append(f"review-reason: {msg.review_reason}")
     lines.append("---")
     lines.append("")
     lines.append(f"# {derive_title(msg)}")
@@ -190,6 +196,8 @@ def is_safe_merge(existing: str, merged: str) -> bool:
     if not merged.strip():
         return False
     if FRONTMATTER_RE.match(existing) and not FRONTMATTER_RE.match(merged):
+        return False
+    if capture_id(existing.encode()) != capture_id(merged.encode()):
         return False
     return _embeds(existing).issubset(_embeds(merged))
 

@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 
 from .embeddings import SemanticIndex
+from .journal import atomic_write
+from .links import Links
 from .vault import is_available
 
 log = logging.getLogger(__name__)
@@ -38,9 +40,11 @@ def relink_note(
     if not semantic_index.enabled or not is_available(path):
         return False, []
     hits = semantic_index.nearest_for_path(path, k=k)
-    new_titles = [h.path.stem for h in hits if h.score >= min_score]
+    links = Links(semantic_index.base_dir, semantic_index.ignore_dirs)
+    new_titles = links.related(path, [h.path for h in hits if h.score >= min_score])
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        text = raw.decode()
     except OSError:
         return False, []
 
@@ -56,7 +60,7 @@ def relink_note(
         # Strip the existing related line (and a leading `---` separator if it became
         # orphaned) without disturbing the rest of the note.
         new_text = _strip_related_block(text, existing_match)
-        path.write_text(new_text, encoding="utf-8")
+        atomic_write(path, new_text.encode(), raw)
         return True, []
 
     new_line = format_related_line(new_titles)
@@ -64,7 +68,7 @@ def relink_note(
         new_text = text[: existing_match.start()] + new_line + text[existing_match.end():]
     else:
         new_text = _insert_related_block(text, new_line)
-    path.write_text(new_text, encoding="utf-8")
+    atomic_write(path, new_text.encode(), raw)
     return True, new_titles
 
 
@@ -81,8 +85,7 @@ def _strip_related_block(text: str, match: re.Match[str]) -> str:
         prefix = text[:above_start]
     # Drop trailing newline after the related line for cleanliness.
     suffix = text[end:]
-    if suffix.startswith("\n"):
-        suffix = suffix[1:]
+    suffix = suffix.removeprefix("\n")
     return prefix + suffix
 
 

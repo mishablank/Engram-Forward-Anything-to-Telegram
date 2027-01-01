@@ -168,7 +168,7 @@ def _with_topic_context(
         for hit in candidates[:5]:
             if hit.path.parent.name in ENTITY_TYPE_FOLDERS.values():
                 body = _read_for_ranking(hit.path, root, ignore)
-                references.extend({ref.casefold() for _, ref in _read_observations(body) if ref})
+                references.extend({ref.split("|")[-1].casefold() for _, ref in _read_observations(body) if ref})
             elif hit.path.parent.name != "Synthesis":
                 references.append(hit.path.stem.casefold())
 

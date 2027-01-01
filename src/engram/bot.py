@@ -33,7 +33,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from . import claims, gitsafe, pending_store, wiki
+from . import claims, gitsafe, inbox, pending_store, wiki
 from .config import (
     DEFAULT_CATEGORY,
     ENTITY_TYPE_FOLDERS,
@@ -51,9 +51,10 @@ from .entities import (
     upsert_entity_page,
 )
 from .fetcher import fetch_urls
-from .inbox import clear_pending, find_pending, move_note, preview
-from .journal import Conflict, Journal, atomic_write, read_current
+from .inbox import find_pending, move_note, preview
+from .journal import Conflict, Journal, atomic_write, capture_id, read_current
 from .linker import Enrichment, answer_from_vault, enrich_note, photo_note
+from .links import Links
 from .note_writer import (
     EMBED_RE,
     CapturedMessage,
@@ -181,6 +182,7 @@ class BotState:
     def __init__(
         self, config: Config, state_dir: Path | None = None, *, anthropic: Anthropic | None = None
     ):
+        config.base_dir = config.base_dir.resolve()
         self.config = config
         self.anthropic = anthropic or Anthropic(api_key=config.anthropic_api_key)
         self.capture_client = (
@@ -354,7 +356,21 @@ class BotState:
         if not await_entities and path.relative_to(self.config.base_dir).parts[0] != "Synthesis":
             self.wiki_ready.set()
 
-    def refresh_vault(self) -> None:
+    def reconcile_paths(self) -> None:
+        root = self.config.base_dir
+        links = Links(root, self.ignore_dirs)
+        candidates = {path for path in links.paths if self.capture_target(path)}
+        moves = self.journal.reconcile(candidates, (*inbox.IGNORE_DIRS, *self.config.private_folders))
+        if moves:
+            self._last_capture = self.journal.latest()
+            for path in links.redirect(moves):
+                self.changed(path)
+            self.wiki_ready.set()
+            log.info("Reconciled %d renamed captures", len(moves))
+
+    def refresh_vault(self, *, reconcile: bool = True) -> None:
+        if reconcile:
+            self.reconcile_paths()
         log.info("Scanning vault: %s", self.config.base_dir)
         self._vault_index = scan_vault(self.config.base_dir, self.ignore_dirs)
         self._vault_loaded_at = time.time()
@@ -745,7 +761,7 @@ async def _process_messages(
     body_text = raw_text
     related, tags = [], []
     source_type = "image" if photos else "other"
-    review_pending = True
+    reasons = [] if private else ["No readable source text"]
     candidate = None
     brief = False
     fetched = {}
@@ -804,12 +820,10 @@ async def _process_messages(
         failed = enrichment.failed
         if failed and replace_path:
             raise RuntimeError("Enrichment unavailable, previous note retained")
-        review_pending = (
-            failed
-            or enrichment.confidence != "high"
-            or enrichment.folder not in state.config.categories
+        reasons = inbox.review_reasons(
+            enrichment, raw_text, urls, fetched, state.config.categories, forced_folder
         )
-        if not review_pending:
+        if "Check the filing category" not in reasons:
             folder = enrichment.folder
         title = enrichment.title or None
         body_text = enrichment.summary or raw_text
@@ -826,7 +840,7 @@ async def _process_messages(
     if forced_folder is not None:
         folder = forced_folder
     if missing_ocr:
-        review_pending = True
+        reasons.append(f"Missing OCR for {missing_ocr} of {len(staged)} images")
 
     root = state.config.base_dir
     if not private and (root / "Raw/Notes").is_dir() and state.capture_target(root / folder):
@@ -863,17 +877,16 @@ async def _process_messages(
                 if state.config.folder_first:
                     existing = suggestion
                 else:
-                    review_pending = True
-                    if suggestion.stem not in related:
-                        related.append(suggestion.stem)
+                    reasons.append("Check a possible duplicate")
+                    related.append(suggestion)
         if (
             existing
             and not replace_path
             and (not state.capture_target(existing) or not is_available(existing))
         ):
             existing = None
-            review_pending = True
-        if existing and not replace_path and review_pending and not forced_folder:
+            reasons.append("Previous note unavailable")
+        if existing and not replace_path and reasons and (not forced_folder or failed or missing_ocr):
             existing = None
         dest = existing.parent if existing else state.config.base_dir / folder
         state.journal.relative(dest / "attachments")
@@ -892,8 +905,16 @@ async def _process_messages(
             forwarded_from=info.get("from"),
             forwarded_at=info.get("date"),
             original_message_id=info.get("message_id"),
-            review_pending=review_pending,
+            review_pending=bool(reasons),
+            review_reason=", ".join(reasons),
+            capture_id=capture_id(previous or b"") or hashlib.sha256(token.encode()).hexdigest(),
         )
+        links = Links(root, state.ignore_dirs)
+        path = existing or build_filename(capture, dest)
+        related = links.related(path, related)
+        if not private and not failed:
+            capture.text = links.validate(capture.text)
+            body_text = capture.text
         operation = ""
         if existing and not replace_path:
             previous = read_current(existing)
@@ -902,6 +923,8 @@ async def _process_messages(
             content, merged = await asyncio.to_thread(
                 render_merge, previous.decode(), capture, state.anthropic
             )
+            if merged:
+                content = links.validate(content)
             operation = " (merged)" if merged else " (appended)"
         else:
             content = build_content(capture, related=related, tags=tags)
@@ -909,13 +932,14 @@ async def _process_messages(
                 for embed in EMBED_RE.findall(previous.decode()):
                     if embed not in content:
                         content += "\n" + embed + "\n"
-        path = existing or build_filename(capture, dest)
         try:
             state.journal.save(token, chat_id, path, previous, content.encode(), raw_text, failed)
         except Conflict:
             if state.journal.operation(token):
                 raise
             capture.review_pending = True
+            capture.review_reason = "Concurrent edit prevented a safe merge"
+            capture.capture_id = hashlib.sha256(token.encode()).hexdigest()
             path = build_filename(capture, dest)
             content = build_content(capture, related=related, tags=tags)
             state.journal.save(token, chat_id, path, None, content.encode(), raw_text, failed)
@@ -1352,9 +1376,8 @@ async def _run_job(state: BotState, tg: Bot, job: sqlite3.Row) -> None:
         chat_id=job["chat"],
         replace_path=replacement,
     )
-    status = (
-        "Saved for review · enrichment failed" if journal.operation(token)["fallback"] else "Saved"
-    )
+    reason = inbox.reason(journal.operation(token)["after"].decode())
+    status = f"Saved for review · {reason}" if reason else "Saved"
     relative = path.relative_to(state.config.base_dir)
     parent = relative.parent.as_posix()
     detail = folder.removeprefix(parent) if folder.startswith(parent) else ""
@@ -1406,7 +1429,13 @@ async def _wiki_worker(state: BotState) -> None:
         try:
             entities = await asyncio.to_thread(extract_entities, state.capture_client, path.stem, body)
             async with state.writer:
-                if state.journal.operation(token)["status"] != "saved" or not is_available(path):
+                row = state.journal.operation(token)
+                path = state.config.base_dir / row["path"]
+                if row["status"] != "saved" or not state.capture_target(path) or not is_available(path):
+                    continue
+                links = Links(state.config.base_dir, state.ignore_dirs)
+                reference = links.reference(path, full=True)
+                if not reference:
                     continue
                 for entity in entities:
                     target = entity_path(state.config.base_dir, entity)
@@ -1415,7 +1444,7 @@ async def _wiki_worker(state: BotState) -> None:
                     ):
                         continue
                     written = await asyncio.to_thread(
-                        upsert_entity_page, state.config.base_dir, entity, path.stem
+                        upsert_entity_page, state.config.base_dir, entity, reference
                     )
                     state.changed(written, await_entities=True)
         except Exception:
@@ -1461,6 +1490,7 @@ async def _index_worker(state: BotState) -> None:
             remaining = state._vault_loaded_at + VAULT_REFRESH_SECONDS - time.time()
             if remaining <= 0:
                 async with state.writer:
+                    state.reconcile_paths()
                     state._vault_index = await asyncio.to_thread(
                         scan_vault, state.config.base_dir, state.ignore_dirs
                     )
@@ -1577,18 +1607,22 @@ def _move_capture(state: BotState, path: Path, dest: Path, expected: bytes) -> P
     state.journal.relative(path)
     if read_current(path) != expected:
         raise Conflict
+    if path.parent != dest:
+        candidate = inbox.move_target(path, dest)
+        if state.journal.db.execute(
+            "SELECT 1 FROM operations WHERE status='saved' AND path=?",
+            (state.journal.relative(candidate),),
+        ).fetchone():
+            raise Conflict
     moved = move_note(path, dest) if path.parent != dest else path
-    clear_pending(moved)
-    with state.journal.db as db:
-        db.execute(
-            "UPDATE operations SET path=?,after=? WHERE path=? AND after=? AND status='saved'",
-            (
-                state.journal.relative(moved),
-                moved.read_bytes(),
-                state.journal.relative(path),
-                expected,
-            ),
-        )
+    reviewed = inbox.reviewed_content(expected.decode()).encode()
+    if reviewed != expected:
+        inbox.atomic_write(moved, reviewed, expected)
+    state.journal.relocate(path, moved, reviewed=(expected, reviewed))
+    if moved != path:
+        links = Links(state.config.base_dir, state.ignore_dirs)
+        for updated in links.redirect({path: moved}):
+            state.changed(updated)
     state._last_capture = state.journal.latest()
     state.changed(path)
     state.changed(moved)
@@ -1607,9 +1641,8 @@ async def save_answer(state: BotState, update: Update) -> None:
         return
     question, answer = thread.turns[-1]
     citations = re.findall(r"\[\[([^\]\n]+)\]\]", answer)
-    valid = [
-        p.stem for p in thread.sources if state.permitted(p) and is_available(p)
-    ]
+    links = Links(state.config.base_dir, state.ignore_dirs)
+    valid = [p.stem for p in thread.sources if links.reference(p)]
     if (
         not citations
         or any(valid.count(ref) != 1 for ref in citations)
@@ -1617,6 +1650,9 @@ async def save_answer(state: BotState, update: Update) -> None:
     ):
         await chat.send_message("Cannot save this answer. Check its citations and formatting.")
         return
+    for path in thread.sources:
+        if path.stem in citations:
+            answer = answer.replace(f"[[{path.stem}]]", f"[[{links.reference(path)}]]")
     title = " ".join(re.sub(r"[\[\]<>]", "", question).split())
     body = f"# {title}\n\n{answer}\n".replace("\u2014", "–").encode()
     key = hashlib.sha256(body).hexdigest()[:16]
@@ -1711,7 +1747,8 @@ def make_handlers(state: BotState):
     async def on_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
             return
-        await asyncio.to_thread(state.refresh_vault)
+        state.reconcile_paths()
+        await asyncio.to_thread(state.refresh_vault, reconcile=False)
         await update.effective_chat.send_message(
             f"Reindexed {len(state._vault_index.titles)} notes."
         )
@@ -1851,6 +1888,13 @@ def make_handlers(state: BotState):
             await query.answer("Capture unavailable.", show_alert=True)
             return
         path = state.config.base_dir / row["path"]
+        if not path.exists():
+            state.reconcile_paths()
+            row = state.journal.operation(token)
+            path = state.config.base_dir / row["path"]
+            if not path.exists():
+                await query.answer("Cannot identify the moved note safely.", show_alert=True)
+                return
         await query.answer()
         try:
             state.journal.relative(path)
@@ -2017,6 +2061,8 @@ def make_handlers(state: BotState):
         preview_text = preview(path, max_lines=6)
         rel = path.parent.name if path.parent != state.config.base_dir else "/"
         header = f"📥 *Review:* {path.stem}\n_(in {rel})_"
+        if reason := inbox.reason(path.read_text()):
+            header += f"\n{reason}"
         body = f"{header}\n\n{preview_text}" if preview_text else header
         kb = _review_keyboard(token, state.config.categories)
         await send(_truncate(body), reply_markup=kb, disable_web_page_preview=True)
@@ -2024,14 +2070,15 @@ def make_handlers(state: BotState):
     async def on_inbox(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
             return
-        pending = find_pending(state.config.base_dir)
+        pending = find_pending(state.config.base_dir, state.ignore_dirs)
         if not pending:
             await update.effective_chat.send_message("Inbox is empty — no pending reviews.")
             return
         lines = [f"📥 *{len(pending)} note(s) pending review:*", ""]
         for p in pending[:10]:
             rel = p.parent.name if p.parent != state.config.base_dir else "/"
-            lines.append(f"• [[{p.stem}]] _(in {rel})_")
+            reason = inbox.reason(p.read_text())
+            lines.append(f"• [[{p.stem}]] _(in {rel})_" + (f" · {reason}" if reason else ""))
         if len(pending) > 10:
             lines.append(f"_…and {len(pending) - 10} more_")
         lines.append("")
@@ -2043,7 +2090,7 @@ def make_handlers(state: BotState):
     async def on_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not _is_authorized(state, update):
             return
-        pending = find_pending(state.config.base_dir)
+        pending = find_pending(state.config.base_dir, state.ignore_dirs)
         if not pending:
             await update.effective_chat.send_message("Nothing to review.")
             return
@@ -2110,7 +2157,7 @@ def make_handlers(state: BotState):
         chat = update.effective_chat
         if chat is None:
             return
-        remaining = find_pending(state.config.base_dir)
+        remaining = find_pending(state.config.base_dir, state.ignore_dirs)
         # Filter the just-processed path in case of race.
         remaining = [p for p in remaining if p != path]
         if remaining:
@@ -2211,13 +2258,16 @@ def make_handlers(state: BotState):
                 judge_client=state.capture_client,
             )
 
+        links = Links(base_dir, state.ignore_dirs)
         notes = [
-            (p.stem, load_note_body(p)) for p in _vault_note_paths(base_dir) if state.permitted(p)
+            (ref, load_note_body(p)) for p in _vault_note_paths(base_dir)
+            if state.permitted(p) and (ref := links.reference(p))
         ]
         entity_pages = await asyncio.to_thread(
             rebuild_entity_pages, base_dir, state.anthropic, notes
         )
-        await asyncio.to_thread(state.refresh_vault)
+        state.reconcile_paths()
+        await asyncio.to_thread(state.refresh_vault, reconcile=False)
         await asyncio.to_thread(gitsafe.snapshot, base_dir, "engram: post-rebuild")
         await update.effective_chat.send_message(
             f"Rebuild done. Merged {merges} duplicate note(s). "
@@ -2300,6 +2350,7 @@ def main() -> None:
             api_key=config.anthropic_api_key, http_client=DefaultHttpxClient(limits=limits)
         ),
     )
+    state.reconcile_paths()
     state._vault_index = scan_vault(config.base_dir, state.ignore_dirs)
     state._vault_loaded_at = time.time()
 

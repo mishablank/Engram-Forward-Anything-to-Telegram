@@ -19,7 +19,7 @@ Built as a personal second-brain pipeline; published in case it's useful to anyo
 
 - **Capture anything** — text, URLs, photos, voice notes, PDFs, Word docs (`.docx`/`.doc`), plain-text/code files, forwarded posts, YouTube links. Media groups (multi-photo posts) are debounced and stitched into a single note.
 - **Read the contents, not just the message** — vision OCR from the configured provider for photos, OpenAI Whisper for voice, PyPDF/python-docx for documents, YouTube Transcript API for videos, plain HTTP fetcher for web pages.
-- **Automatic filing** – Forward an item in a private chat. High-confidence captures go straight to the chosen category. Ambiguous captures go to review. Set `FOLDER_FIRST=true` to choose every folder manually.
+- **Automatic filing** – Engram files clear captures directly. Medium-confidence routing also qualifies when the claims are attributed and backed by a fetched source, a source line or your folder choice. /inbox and /review explain missing evidence, OCR gaps, uncertain routing, possible duplicates and write conflicts. Set `FOLDER_FIRST=true` to choose every folder manually.
 - **Reversible deduplication** – Replayed Telegram updates are ignored. A matching source URL can trigger a merge. In automatic mode, similar titles and semantic matches are suggestions for review. The journal retains the original source, the previous note and its replacement.
 - **Entity (wiki) pages** — every capture also grows typed backbone pages under `People/`, `Concepts/`, and `Projects/`. Each entity page accumulates one grounded observation per source note plus `[[backlinks]]`, turning the chronological capture stream into a navigable wiki.
 - **Source attribution** – Engram labels individual statements as facts, opinions, predictions, hypotheses, reports or proposals. Entity pages and synthesis use these labels to keep the speaker and qualifications attached to the claim.
@@ -28,6 +28,12 @@ Built as a personal second-brain pipeline; published in case it's useful to anyo
 - **Retroactive rebuild** — `/rebuild` git-snapshots the vault, merges existing duplicate notes, and rebuilds all entity pages from scratch. One command turns an existing note pile into the wiki.
 - **Capture controls** – Use Open for an Obsidian URI, Move to refile a newly created note, or Undo to reverse a capture. Retry is available for failed processing or enrichment.
 - **Private chats** – Only people on the allowlist can use the bot. They share one vault.
+
+## Links and renames
+
+Engram checks suggested links against available notes before saving. When a specific file is known, matching names can be distinguished by folder. A title alone cannot select among namesakes. Review queues exclude maintenance fixtures, archives, derived pages and private folders.
+
+New captures carry an engram-id property. Keep it when renaming a note. The worker checks for moves on startup, during the ten-minute index refresh and on /refresh. It updates saved journal paths and unambiguous wiki references. Older notes need a unique match to the original saved bytes or a checksum-verified Markdown snapshot. Copies, unmatched edits and occupied destinations are left alone. Manual edits still block unsafe undo. Generated synthesis pages refresh separately.
 
 ## How it works
 

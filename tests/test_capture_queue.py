@@ -23,7 +23,9 @@ async def test_short_text_keeps_facts_and_overlaps_search(
     tmp_path: Path, monkeypatch
 ) -> None:
     state = make_state(tmp_path, monkeypatch)
-    state._vault_index.titles = ["Distance Log"]
+    state.config.base_dir.mkdir(exist_ok=True)
+    (state.config.base_dir / "Distance Log.md").write_text("Run log")
+    state.refresh_vault()
     source = "В субботу планирую пробежать 5 км по набережной."
     rendezvous = threading.Barrier(2, timeout=2)
     state._semantic_index.embedder = MagicMock()
@@ -61,7 +63,9 @@ async def test_brief_prompt_filters_irrelevant_tags_and_capture_times(
 ) -> None:
     state = make_state(tmp_path, monkeypatch)
     title = "2026-12-20 10-30 Field notebook"
-    state._vault_index.titles = [title]
+    state.config.base_dir.mkdir(exist_ok=True)
+    (state.config.base_dir / f"{title}.md").write_text("Notebook")
+    state.refresh_vault()
     state._vault_index.tags = ["notebook", "gear-count", "library", "field-notebook"]
     state.anthropic.messages.create.return_value = model_reply(
         '{"folder":"Other","confidence":"low","title":"Field notebook has 96 blank pages",'
