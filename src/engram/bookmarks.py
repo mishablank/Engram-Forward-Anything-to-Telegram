@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,10 @@ HOST = re.compile(r"(?:(?:www|mobile)\.)?(?:x|twitter)\.com")
 POST = re.compile(
     r"/([a-zA-Z0-9_]{1,15}|i/web)/status/([0-9]{1,20})(?:/(?:photo|video)/[0-9]+)?/?"
 )
+
+
+def review_stem(key: str) -> str:
+    return f"X review {hashlib.sha256(key.encode()).hexdigest()[:16]}"
 
 
 def post(url: str) -> tuple[str, str]:

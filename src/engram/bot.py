@@ -2486,6 +2486,11 @@ def main() -> None:
     async def on_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await save_answer(state, update)
 
+    async def on_bookmark(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from .bookmark_alerts import choose
+
+        await choose(config.base_dir, state_dir, config.allowed_user_ids, update.callback_query)
+
     app.add_handler(CommandHandler("start", on_start))
     app.add_handler(CommandHandler("save", on_save))
     app.add_handler(CommandHandler("refresh", on_refresh))
@@ -2501,6 +2506,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(on_folder_choice, pattern=r"^f\|"))
     app.add_handler(CallbackQueryHandler(on_capture_action, pattern=r"^c\|"))
     app.add_handler(CallbackQueryHandler(on_review_choice, pattern=r"^r\|"))
+    app.add_handler(CallbackQueryHandler(on_bookmark, pattern=r"^x\|"))
     app.add_handler(
         MessageHandler(
             (filters.TEXT & ~filters.COMMAND)
