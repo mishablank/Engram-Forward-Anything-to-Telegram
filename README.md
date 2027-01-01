@@ -2,7 +2,7 @@
 
 > **Forward anything to Telegram. Get a tagged, linked, deduplicated Obsidian note back.**
 
-[![CI](https://github.com/mishablank/Engram/actions/workflows/ci.yml/badge.svg)](https://github.com/mishablank/Engram/actions/workflows/ci.yml)
+[![CI](https://github.com/mishablank/Engram-Forward-Anything-to-Telegram/actions/workflows/ci.yml/badge.svg)](https://github.com/mishablank/Engram-Forward-Anything-to-Telegram/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/engram-bot.svg)](https://pypi.org/project/engram-bot/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -11,7 +11,7 @@ An *engram* is the physical trace a memory leaves in the brain — the durable s
 
 Built as a personal second-brain pipeline; published in case it's useful to anyone else.
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template?template=https://github.com/mishablank/Engram)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template?template=https://github.com/mishablank/Engram-Forward-Anything-to-Telegram)
 
 ---
 
@@ -22,6 +22,8 @@ Built as a personal second-brain pipeline; published in case it's useful to anyo
 - **Automatic filing** – Forward an item in a private chat. High-confidence captures go straight to the chosen category. Ambiguous captures go to review. Set `FOLDER_FIRST=true` to choose every folder manually.
 - **Reversible deduplication** – Replayed Telegram updates are ignored. A matching source URL can trigger a merge. In automatic mode, similar titles and semantic matches are suggestions for review. The journal retains the original source, the previous note and its replacement.
 - **Entity (wiki) pages** — every capture also grows typed backbone pages under `People/`, `Concepts/`, and `Projects/`. Each entity page accumulates one grounded observation per source note plus `[[backlinks]]`, turning the chronological capture stream into a navigable wiki.
+- **Source attribution** – Engram labels individual statements as facts, opinions, predictions, hypotheses, reports or proposals. Entity pages and synthesis use these labels to keep the speaker and qualifications attached to the claim.
+- **[Weekly digest](SECOND_BRAIN.md#cloud-digest)** – The optional cloud job sends the owner up to three lessons from last week's captures, links to the original notes and one thing to try. It runs Mondays at 08:00 UTC.
 - **Vault-grounded Q&A** – `/ask` retrieves notes with keyword and semantic search, then sends the question, recent turns and matching excerpts to the configured capture provider. Reply with `/save` to retain a cited answer.
 - **Retroactive rebuild** — `/rebuild` git-snapshots the vault, merges existing duplicate notes, and rebuilds all entity pages from scratch. One command turns an existing note pile into the wiki.
 - **Capture controls** – Use Open for an Obsidian URI, Move to refile a newly created note, or Undo to reverse a capture. Retry is available for failed processing or enrichment.
@@ -65,7 +67,7 @@ The PyPI distribution name is `engram-bot` (because `engram` is squatted on PyPI
 ### From source
 
 ```bash
-git clone https://github.com/mishablank/Engram.git
+git clone https://github.com/mishablank/Engram-Forward-Anything-to-Telegram.git Engram
 cd Engram
 uv sync
 cp .env.example .env
@@ -215,8 +217,7 @@ The test suite covers the bot handlers, vault indexing, embeddings, dedupe, link
 
 ## Roadmap
 
-- **Local-model support** — swap Claude / OpenAI for Ollama or llama.cpp so the bot can run end-to-end without paid API keys. Embeddings first (cheapest win), then enrichment. Tracked in [#1](https://github.com/mishablank/Engram/issues/1) — help welcome.
-- **Scheduled maintenance** — a nightly pass that re-synthesises entity leads, reconciles contradictions across notes, and DMs a digest of what changed in the vault overnight.
+- **Local-model support** – swap Claude / OpenAI for Ollama or llama.cpp so the bot can run end-to-end without paid API keys. Embeddings first (cheapest win), then enrichment. Tracked in [#1](https://github.com/mishablank/Engram-Forward-Anything-to-Telegram/issues/1) – help welcome.
 
 ## Privacy and storage
 

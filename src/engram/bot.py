@@ -33,7 +33,7 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
-from . import gitsafe, pending_store, wiki
+from . import claims, gitsafe, pending_store, wiki
 from .config import (
     DEFAULT_CATEGORY,
     ENTITY_TYPE_FOLDERS,
@@ -812,7 +812,14 @@ async def _process_messages(
         if not review_pending:
             folder = enrichment.folder
         title = enrichment.title or None
-        body_text = f"- {raw_text}" if brief and media else enrichment.summary or raw_text
+        body_text = enrichment.summary or raw_text
+        if brief and media and raw_text not in body_text:
+            original = f"- **Report** · Captured text · {raw_text}"
+            points = [claims.parse(line) for line in body_text.splitlines()]
+            if not failed and points and all(p and p[2] in raw_text for p in points):
+                body_text = f"{body_text}\n{original}"
+            else:
+                body_text = original
         related, tags = list(enrichment.related), enrichment.tags
         source_type = "image" if photos and brief else enrichment.source_type
 

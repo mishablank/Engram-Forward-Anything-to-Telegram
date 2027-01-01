@@ -266,8 +266,8 @@ async def test_rebuild_aborts_without_verified_snapshot(tmp_path: Path, monkeypa
 
 def test_malformed_route_never_becomes_high_confidence() -> None:
     for raw in [
-        '{"title":"t","summary":"s","folder":"AI"}',
-        '{"title":"t","summary":"s","folder":"Unknown","confidence":"high"}',
+        '{"title":"t","summary":"- **Fact** · Source · s","folder":"AI"}',
+        '{"title":"t","summary":"- **Fact** · Source · s","folder":"Unknown","confidence":"high"}',
     ]:
         result = linker._parse_response(raw, set(), ("AI",))
         assert result.confidence == "low"
