@@ -357,6 +357,7 @@ def brief(
                         field: {"type": "integer", "enum": indices} for field in fields
                     }),
                     limit=100,
+                    reasoning_effort="medium",
                 ))
                 indices = [ranking[field] for field in fields]
                 if any(type(i) is not int or not 1 <= i <= len(paths) for i in indices):
@@ -401,6 +402,7 @@ def brief(
                 ),
                 schema=wiki._object(**schema),
                 limit=550,
+                reasoning_effort="medium",
             )
             raw = json.loads(answer)
             if not isinstance(raw, dict) or raw.keys() != schema.keys():

@@ -256,6 +256,7 @@ def compare(client: OpenAI, note: str, live: str) -> tuple[str, str, str]:
             "unclear and an empty quote. Return the original claim id."
         ),
         limit=400,
+        reasoning_effort="medium",
         schema=schema,
     )
     result = json.loads(response)
@@ -283,6 +284,7 @@ def compare(client: OpenAI, note: str, live: str) -> tuple[str, str, str]:
                 "in page availability, and mere differences in wording."
             ),
             limit=80,
+            reasoning_effort="medium",
             schema=wiki._object(confirmed={"type": "boolean"}),
         )
         if json.loads(check)["confirmed"] is not True:

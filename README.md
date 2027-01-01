@@ -146,6 +146,8 @@ If you don't want any of that, just run it on your laptop or a home server. See 
 
 All config is via environment variables (loaded from `.env` if present). See [.env.example](.env.example).
 
+With `CAPTURE_PROVIDER=openai`, Engram uses GPT-6 Luna. Capture, image transcription, tagging, entity extraction and duplicate checks run with reasoning off. Wiki synthesis, evidence review, maintenance source checks, weekly digest selection and writing, and `/ask` use medium reasoning. Each medium request allows up to 4,096 additional tokens for reasoning and output. Embeddings and audio transcription use separate models.
+
 | Variable | Required | Purpose |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | yes | Bot token from @BotFather |

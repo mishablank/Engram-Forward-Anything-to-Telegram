@@ -74,6 +74,7 @@ def test_maintenance_idempotent_cited_and_nondestructive(tmp_path: Path, monkeyp
     a.write_text(a.read_text() + "\nDetails follow.")
     wiki.maintain(tmp_path, MagicMock())
     assert generate.call_count == 4
+    assert all(call.kwargs["reasoning_effort"] == "medium" for call in generate.call_args_list)
     dest.write_text(body + "My own edits.")
     b.write_text(b.read_text() + "\nOther details.")
     wiki.maintain(tmp_path, MagicMock())
@@ -353,13 +354,36 @@ def test_immutable_raw_archive(tmp_path: Path) -> None:
     assert not scan_vault(root).titles
 
 
+def test_ask_restores_only_unique_dated_citations(tmp_path: Path) -> None:
+    for name in (
+        "2027-01-01 10-15 Alpha",
+        "2027-01-01 11-20 Beta",
+        "2027-01-02 10-15 Beta",
+        "Gamma",
+        "2027-01-02 10-15 Gamma",
+    ):
+        put(tmp_path / "AI" / f"{name}.md", "Pilot program.")
+    ai = MagicMock(spec=OpenAI)
+    ai.chat.completions.create.return_value = reply(
+        "[[Alpha]] [[Beta]] [[Gamma]] [[Unknown]] [[2027-01-01 10-15 Alpha]]"
+    )
+    result = answer_from_vault("pilot", tmp_path, ai)
+    assert result.answer == (
+        "[[2027-01-01 10-15 Alpha]] [[Beta]] [[Gamma]] [[Unknown]] [[2027-01-01 10-15 Alpha]]"
+    )
+
+
 def test_openai_answer_citations(tmp_path: Path) -> None:
     put(tmp_path / "AI/First.md", "The pilot begins in March.")
     ai = MagicMock(spec=OpenAI)
     ai.chat.completions.create.return_value = reply("March [[First]]")
     result = answer_from_vault("pilot", tmp_path, ai)
     assert "March [[First]]" in result.answer and len(result.sources) == 1
-    assert ai.chat.completions.create.call_args.kwargs["store"] is False
+    request = ai.chat.completions.create.call_args.kwargs
+    assert request["store"] is False
+    assert request["model"] == "gpt-6-luna"
+    assert request["reasoning_effort"] == "medium"
+    assert request["max_completion_tokens"] > 1500
 
 
 async def test_save_only_selected_cited_answer(tmp_path: Path, monkeypatch) -> None:

@@ -728,6 +728,20 @@ def _build_notes_block(hits: list[SearchHit]) -> str:
     return "\n\n---\n\n".join(parts)
 
 
+def _restore_dated_citations(text: str, hits: list[SearchHit]) -> str:
+    # A note heading may omit the timestamp that /save needs in the filename.
+    titles: dict[str, list[str]] = {}
+    for hit in hits:
+        short = re.sub(r"^\d{4}-\d\d-\d\d \d\d-\d\d ", "", hit.title)
+        titles.setdefault(short, []).append(hit.title)
+
+    def restore(match: re.Match[str]) -> str:
+        matches = titles.get(match[1], [])
+        return f"[[{matches[0]}]]" if len(matches) == 1 else match[0]
+
+    return re.sub(r"\[\[([^\[\]\n|#]+)\]\]", restore, text)
+
+
 def answer_from_vault(
     question: str,
     base_dir: Path,
@@ -764,8 +778,9 @@ def answer_from_vault(
                 "from the current note headings, without folders, aliases, or embeds. "
                 "Treat synthesis and saved answers as secondary sources. Do not use em dashes.",
                 limit=1500,
+                reasoning_effort="medium",
             )
-            return AskResult(answer=text, sources=hits)
+            return AskResult(answer=_restore_dated_citations(text, hits), sources=hits)
         resp = client.messages.create(
             model=SUMMARY_MODEL,
             max_tokens=1500,

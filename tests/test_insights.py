@@ -214,6 +214,7 @@ def test_report_a_conflict_only_after_second_review(monkeypatch):
     monkeypatch.setattr(insights, "complete", complete)
     assert insights.compare(Mock(), "Limit 80 units.", live)[0] == "unclear"
     assert insights.compare(Mock(), "Limit 80 units.", live)[0] == "conflict"
+    assert all(call.kwargs["reasoning_effort"] == "medium" for call in complete.call_args_list)
 
 
 def test_monday_digest_sends_brief_once_to_owner(tmp_path, monkeypatch):
@@ -356,6 +357,7 @@ def test_three_lesson_brief_ranks_all_sources_and_links_each_choice(monkeypatch)
     editor = Mock(side_effect=[json.dumps(ranking), json.dumps(draft)])
     monkeypatch.setattr(curate, "complete", editor)
     brief = curate.brief(start, end, "2brain", notes, None, Mock())
+    assert all(call.kwargs["reasoning_effort"] == "medium" for call in editor.call_args_list)
     visible = unescape(re.sub(r"<[^>]+>", "", brief))
     assert "28 Dec" in visible and "3 Jan" in visible
     assert "Another idea." in editor.call_args_list[0].args[1] and "Unrelated" not in brief

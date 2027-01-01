@@ -18,7 +18,7 @@ DEFAULT_CATEGORIES: tuple[str, ...] = (
 DEFAULT_CATEGORY = "Other"
 
 SUMMARY_MODEL = "claude-sonnet-4-6"
-OPENAI_CAPTURE_MODEL = "gpt-5.4-mini"
+OPENAI_CAPTURE_MODEL = "gpt-6-luna"
 REDO_MODEL = "claude-opus-4-7"
 VISION_MODEL = "claude-haiku-4-5"
 MERGE_MODEL = "claude-sonnet-4-6"

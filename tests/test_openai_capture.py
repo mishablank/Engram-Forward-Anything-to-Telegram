@@ -56,6 +56,9 @@ def test_openai_brief_verbatim_and_relevant_links_only() -> None:
     assert result.summary == f"- **Fact** · Captured text · {raw}" and result.tags == ["orchid"]
     assert result.related == ["Orchid transport"]
     call = ai.chat.completions.create.call_args.kwargs
+    assert call["model"] == "gpt-6-luna"
+    assert call["reasoning_effort"] == "none"
+    assert call["max_completion_tokens"] == 256
     assert call["store"] is False and call["response_format"]["json_schema"]["strict"]
     assert call["messages"][-1]["content"] == raw
 
@@ -96,6 +99,7 @@ def test_article_quality_retry_and_fail_closed(problem: str) -> None:
     assert create.call_count == 2
     for call in create.call_args_list:
         assert call.kwargs["store"] is False and page in call.kwargs["messages"][-1]["content"]
+        assert call.kwargs["reasoning_effort"] == "none"
     failed = enrich_note(url, VaultIndex(), ai, {url: page})
     assert failed.failed and failed.summary == url and create.call_count == 4
 
@@ -111,6 +115,7 @@ def test_openai_ocr_handles_none_and_truncation(tmp_path: Path) -> None:
     assert ocr_image(image, ai) is None
     call = create.call_args.kwargs
     assert call["store"] is False
+    assert call["reasoning_effort"] == "none"
     assert call["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;")
 
 
