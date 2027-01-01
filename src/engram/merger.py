@@ -4,12 +4,13 @@ import logging
 
 from anthropic import Anthropic
 
+from . import claims
 from .config import MERGE_MODEL
 
 log = logging.getLogger(__name__)
 
 _MERGE_SYSTEM = (
-    "You maintain a personal Obsidian wiki. You are given an EXISTING note and a NEW "
+    claims.RULES + " You maintain a personal Obsidian wiki. You are given an EXISTING note and a NEW "
     "source that is about the same topic. Rewrite the note so it integrates the new "
     "source into a single coherent page. Output the complete updated note in Markdown "
     "and NOTHING else.\n\n"
@@ -18,7 +19,7 @@ _MERGE_SYSTEM = (
     "lines) at the very top. You may add new entries but never delete existing keys.\n"
     "- Integrate the new information into the existing prose. Remove redundancy so the "
     "note becomes sharper, not just longer. Do NOT keep dated '## Update' sections.\n"
-    "- When the new source contradicts the existing note, keep the newer claim and add "
+    "- When the new source contradicts the existing note, preserve both attributed claims and add "
     "a short inline note of the change with its date, e.g. '(was X as of May 11; "
     "updated June 3)'.\n"
     "- Preserve every wikilink [[...]] and every embed ![[...]] exactly as written.\n"
@@ -50,7 +51,7 @@ def merge_note(
 
     Returns "" on any failure so the caller can fall back to a safe append.
     """
-    if not existing_text.strip():
+    if not existing_text.strip() or claims.labeled_lines(existing_text) or claims.labeled_lines(new_text):
         return ""
     date_clause = f" (captured {new_source_date})" if new_source_date else ""
     user_msg = (

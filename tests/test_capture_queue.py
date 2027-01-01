@@ -32,7 +32,7 @@ async def test_short_text_keeps_facts_and_overlaps_search(
         rendezvous.wait()
         return model_reply(
             '{"folder":"Health","confidence":"high","title":"План пробежки на 5 км в субботу",'
-            '"tags":"бег план","related":[1]}'
+            '"kind":"Proposal","tags":"бег план","related":[1]}'
         )
 
     def search(index, model, title, body) -> None:
@@ -45,7 +45,7 @@ async def test_short_text_keeps_facts_and_overlaps_search(
     path, _ = await bot._process_messages(state, [update(client(), 1, source).message])
     saved = path.read_text()
     assert path.parent.name == "Health"
-    assert f"- {source}" in saved and "[[Distance Log]]" in saved
+    assert f"- **Proposal** · Captured text · {source}" in saved and "[[Distance Log]]" in saved
     assert "#бег #план" in saved and "review: pending" not in saved
     lookup.assert_called_once()
     assert lookup.call_args.args[-1] == source
@@ -65,7 +65,7 @@ async def test_brief_prompt_filters_irrelevant_tags_and_capture_times(
     state._vault_index.tags = ["notebook", "gear-count", "library", "field-notebook"]
     state.anthropic.messages.create.return_value = model_reply(
         '{"folder":"Other","confidence":"low","title":"Field notebook has 96 blank pages",'
-        '"tags":"field-notebook stationery","related":[1]}'
+        '"kind":"Fact","tags":"field-notebook stationery","related":[1]}'
     )
     msg = update(client(), 1, "The field notebook has 96 pages.").message
     path, _ = await bot._process_messages(state, [msg])
@@ -96,6 +96,7 @@ async def test_invalid_metadata_uses_full_enrichment(
     fields = {
         "folder": "AI",
         "confidence": "high",
+        "kind": "Fact",
         "title": "Valid title",
         "tags": "tag",
         "related": [],
@@ -104,7 +105,7 @@ async def test_invalid_metadata_uses_full_enrichment(
         model_reply("invalid" if bad is None else json.dumps(fields | bad)),
         model_reply(
             '{"title":"Safe result","folder":"AI","confidence":"high",'
-            '"summary":"- Full summary","tags":["test"]}'
+            '"summary":"- **Fact** · Source · Full summary","tags":["test"]}'
         ),
     ]
     msg = update(client(), 2, "The model scored 94 percent.").message
@@ -121,7 +122,7 @@ async def test_brief_review_on_ambiguous_input_and_lookup_outage(
     monkeypatch.setattr(bot, "find_semantic_duplicate", MagicMock(side_effect=OSError))
     state.anthropic.messages.create.return_value = model_reply(
         '{"folder":"Reading","confidence":"low","title":"An evening note on chapter four",'
-        '"tags":"books reading","related":[]}'
+        '"kind":"Proposal","tags":"books reading","related":[]}'
     )
     msg = update(client(), 3, "Maybe chapter 4 tonight.").message
     path, _ = await bot._process_messages(state, [msg])
@@ -148,7 +149,7 @@ async def test_rich_sources_keep_full_enrichment(
     state = make_state(tmp_path, monkeypatch)
     monkeypatch.setattr(bot, "fetch_urls", lambda urls: {})
     state.anthropic.messages.create.return_value = model_reply(
-        '{"title":"Full result","summary":"- Full summary","folder":"AI","confidence":"high"}'
+        '{"title":"Full result","summary":"- **Fact** · Source · Full summary","folder":"AI","confidence":"high"}'
     )
     await bot._process_messages(state, [update(client(), 1, source).message])
     state.anthropic.messages.create.assert_called_once()
@@ -199,7 +200,7 @@ async def test_brief_match_suggests_without_overwriting(
     monkeypatch.setattr(bot, "find_semantic_duplicate", lambda *args: previous)
     state.anthropic.messages.create.return_value = model_reply(
         '{"folder":"AI","confidence":"high","title":"The new score for the model",'
-        '"tags":"model","related":[]}'
+        '"kind":"Fact","tags":"model","related":[]}'
     )
     msg = update(client(), 1, "The benchmark score was 79.").message
     path, _ = await bot._process_messages(state, [msg])
@@ -775,7 +776,7 @@ async def test_short_media_keeps_transcript_and_runs_search_in_parallel(
         fence.wait()
         return model_reply(
             '{"folder":"Personal","confidence":"high","title":"Train departure at 18:40",'
-            '"tags":"train travel","related":[]}'
+            '"kind":"Fact","tags":"train travel","related":[]}'
         )
 
     state.anthropic.messages.create.side_effect = metadata
@@ -792,7 +793,7 @@ async def test_short_media_keeps_transcript_and_runs_search_in_parallel(
         forward_info={"from": "test"},
     )
     saved = path.read_text()
-    assert f"- {text}" in saved and "#train #travel" in saved
+    assert f"- **Fact** · Captured text · {text}" in saved and "#train #travel" in saved
     assert state.journal.operation("short")["source"] == text
     if photos:
         assert "source-type: image" in saved
@@ -804,7 +805,7 @@ async def test_short_media_keeps_transcript_and_runs_search_in_parallel(
 async def test_complex_media_still_uses_full_prompt(tmp_path: Path, monkeypatch, raw: str) -> None:
     state = make_state(tmp_path, monkeypatch)
     state.anthropic.messages.create.return_value = model_reply(
-        '{"title":"Report","summary":"- details","folder":"AI","confidence":"high"}'
+        '{"title":"Report","summary":"- **Fact** · Source · details","folder":"AI","confidence":"high"}'
     )
     await bot._process_messages(state, [], extra_text=raw)
     state.anthropic.messages.create.assert_called_once()
@@ -926,7 +927,7 @@ def test_long_article_parallel_enrichment_is_grounded_or_reverts(problem: str) -
     page = "Evidence supporting the published findings. " * 200
     client = MagicMock()
     fence = threading.Barrier(3, timeout=2)
-    full = model_reply('{"title":"Full","summary":"- Original summary","folder":"AI"}')
+    full = model_reply('{"title":"Full","summary":"- **Fact** · Source · Original summary","folder":"AI"}')
     sections = [
         ["Headline finding", "Research scope"],
         ["Trial design", "Sampling method", "Intervention", "Measured effect"],
@@ -942,7 +943,7 @@ def test_long_article_parallel_enrichment_is_grounded_or_reverts(problem: str) -
         fence.wait()
         role = content[-1]["text"]
         i = next(j for j in range(3) if f"Part {j + 1}/3" in role)
-        bullets = [f"- {line}." for line in sections[i]]
+        bullets = [f"- **Fact** · Paper · {line}." for line in sections[i]]
         if i == 0:
             return model_reply(
                 json.dumps(
@@ -961,7 +962,7 @@ def test_long_article_parallel_enrichment_is_grounded_or_reverts(problem: str) -
             if problem == "error":
                 raise TimeoutError()
             if problem == "repeat":
-                bullets[1] = "- HEADLINE finding!"
+                bullets[1] = "- **Fact** · Paper · HEADLINE finding!"
             else:
                 bullets.pop()
         return model_reply("\n".join(bullets))
@@ -972,7 +973,7 @@ def test_long_article_parallel_enrichment_is_grounded_or_reverts(problem: str) -
         assert result.title == "Full"
         assert client.messages.create.call_count == 4
     else:
-        assert result.summary.splitlines() == [f"- {line}." for part in sections for line in part]
+        assert result.summary.splitlines() == [f"- **Fact** · Paper · {line}." for part in sections for line in part]
         assert result.related == ["Real"] and result.tags == ["study"]
         assert result.source_type == "paper" and result.confidence == "high"
         assert client.messages.create.call_count == 3
@@ -1026,13 +1027,13 @@ def test_article_fanout_only_for_single_long_url(case: str) -> None:
         fetched["https://example.org/more"] = "other page"
     client = MagicMock()
     client.messages.create.return_value = model_reply(
-        '{"title":"Report","summary":"- details","folder":"AI","confidence":"high"}'
+        '{"title":"Report","summary":"- **Fact** · Source · details","folder":"AI","confidence":"high"}'
     )
     raw = f"My notes on {url}" if case == "mixed" else url
     enrich_note(raw, VaultIndex(), client, fetched, redo=case == "redo")
     client.messages.create.assert_called_once()
     req = client.messages.create.call_args.kwargs
-    assert req["max_tokens"] == 4000 and "EXACTLY 10 sentences" in req["system"][0]["text"]
+    assert req["max_tokens"] == 4000 and "Up to 10 distinct points" in req["system"][0]["text"]
     assert raw in req["messages"][0]["content"]
 
 
@@ -1059,6 +1060,7 @@ async def test_short_media_titles_only_use_grounded_relative_dates(
                 "title": title,
                 "confidence": "high",
                 "related": [],
+                "kind": "Fact",
                 "tags": "walking",
             }
         )
@@ -1078,7 +1080,7 @@ async def test_short_media_keeps_original_when_metadata_validation_fails(
         model_reply("invalid"),
         model_reply(
             '{"title":"Friday ferry","folder":"Personal","tags":["ferry"],'
-            '"confidence":"high","summary":"- A ferry trip.\\n- No other context was given."}'
+            '"confidence":"high","summary":"- **Fact** · Source · A ferry trip.\\n- **Fact** · Source · No other context was given."}'
         ),
     ]
     path, _ = await bot._process_messages(state, [], extra_text=raw)

@@ -7,6 +7,18 @@ import pytest
 
 from engram import curate
 from engram.config import Config
+from engram.journal import Journal
+
+
+def record_captures(cfg: Config, state: Path, when: datetime, *names: str) -> None:
+    journal = Journal(state, cfg.base_dir, cfg.telegram_token.partition(":")[0])
+    with journal.db:
+        for name in names:
+            journal.db.execute(
+                "INSERT INTO operations VALUES (?,7,?,NULL,?,'saved',?,'',0)",
+                (f"{name}-{when}", name, (cfg.base_dir / name).read_bytes(), when.timestamp()),
+            )
+    journal.db.close()
 
 
 def sample(tmp_path: Path) -> Config:
@@ -99,6 +111,7 @@ def test_cloud_digest_keeps_vault_read_only_and_honors_offset(
     }
     (folder / "plan.json").write_text(json.dumps(plan))
     (cfg.base_dir / "AI/Two.md").write_text("New finding. #ai-agents")
+    record_captures(cfg, state, start - timedelta(days=2), "AI/Two.md")
     (cfg.base_dir / "Synthesis/Core - Agents.md").write_text("Updated on Mac")
 
     def snapshot() -> dict[Path, bytes]:
@@ -108,6 +121,7 @@ def test_cloud_digest_keeps_vault_read_only_and_honors_offset(
     send = Mock()
     clock = Mock(wraps=datetime)
     monkeypatch.setattr(curate, "datetime", clock)
+    monkeypatch.setattr(curate, "complete", Mock(side_effect=TimeoutError()))
     monkeypatch.setattr(curate, "send", send)
     monkeypatch.setattr(curate, "load_config", lambda: cfg)
     monkeypatch.setenv("ENGRAM_STATE_DIR", str(state))

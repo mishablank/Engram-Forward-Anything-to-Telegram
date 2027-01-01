@@ -21,6 +21,7 @@ def reply(data: str | dict, reason: str = "stop") -> SimpleNamespace:
 
 def metadata() -> dict:
     return {
+        "kind": "Fact",
         "title": "Orchid pilot costs four pounds",
         "tags": "orchid transport",
         "confidence": "high",
@@ -52,7 +53,7 @@ def test_openai_brief_verbatim_and_relevant_links_only() -> None:
     raw = "The Orchid pilot costs four pounds."
     index = VaultIndex(titles=["Orchid transport", "Local fruit prices"])
     result = enrich_note(raw, index, ai, brief=True)
-    assert result.summary == f"- {raw}" and result.tags == ["orchid"]
+    assert result.summary == f"- **Fact** · Captured text · {raw}" and result.tags == ["orchid"]
     assert result.related == ["Orchid transport"]
     call = ai.chat.completions.create.call_args.kwargs
     assert call["store"] is False and call["response_format"]["json_schema"]["strict"]
@@ -75,14 +76,15 @@ def test_article_quality_retry_and_fail_closed(problem: str) -> None:
         "Timetable",
         "Next steps",
     ]
-    good = dict(metadata(), related=[], source_type="article", summary=sentences, tags=["orchid"])
-    bad = dict(good, summary=sentences.copy())
+    points = [{"kind": "Fact", "source": "Schedule", "text": s} for s in sentences]
+    good = dict(metadata(), related=[], source_type="article", summary=points, tags=["orchid"])
+    bad = dict(good, summary=[dict(item) for item in points])
     if problem == "repeat":
-        bad["summary"][3] = "PILOT COST!"
+        bad["summary"][3]["text"] = "PILOT COST!"
     if problem == "short":
         bad["summary"].pop()
     if problem == "embed":
-        bad["summary"][3] = "![[malicious]]"
+        bad["summary"][3]["text"] = "![[malicious]]"
     wrong = reply(
         "{" if problem == "invalid" else bad, "length" if problem == "truncated" else "stop"
     )
@@ -90,7 +92,7 @@ def test_article_quality_retry_and_fail_closed(problem: str) -> None:
     create = ai.chat.completions.create
     create.side_effect = [wrong, reply(good), wrong, wrong]
     result = enrich_note(url, VaultIndex(), ai, {url: page})
-    assert result.summary.splitlines() == [f"- {s}" for s in sentences]
+    assert result.summary.splitlines() == [f"- **Fact** · Schedule · {s}" for s in sentences]
     assert create.call_count == 2
     for call in create.call_args_list:
         assert call.kwargs["store"] is False and page in call.kwargs["messages"][-1]["content"]
@@ -142,7 +144,7 @@ def test_article_links_require_source_evidence_and_valid_ids() -> None:
             metadata(),
             source_type="article",
             related=[1, 2, 2, 3, 0, -1, 99, True, "1"],
-            summary=["The Orchid ferry requires advance booking."],
+            summary=[{"kind": "Fact", "source": "Guide", "text": "The Orchid ferry requires advance booking."}],
             tags=["ferry"],
         )
     )
@@ -252,7 +254,7 @@ async def test_photo_metadata_reuse_requires_full_context(
         text *= 12
         responses = [
             reply(dict(brief, text=text)),
-            reply(dict(brief, summary=["All project details."], tags=["orchid"], related=[])),
+            reply(dict(brief, summary=[{"kind": "Fact", "source": "Photo", "text": "All project details."}], tags=["orchid"], related=[])),
         ]
     create = ai.chat.completions.create
     create.side_effect = [*responses, AssertionError("unexpected call")]

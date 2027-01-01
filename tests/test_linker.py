@@ -13,7 +13,7 @@ def test_enrich_parses_title_summary_related_tags():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
         '{"folder": "AI", "source_type": "tweet", "title": "Meta-Meta-Prompting", '
-        '"summary": "- point one\\n- point two", '
+        '"summary": "- **Fact** · Post · point one\\n- **Opinion** · Author · point two", '
         '"related": ["Note A", "Unknown"], "tags": ["#AI", "Agents"]}'
     )
     idx = VaultIndex(titles=["Note A", "Note B"], tags=["ai"])
@@ -29,7 +29,7 @@ def test_enrich_parses_title_summary_related_tags():
 def test_enrich_redo_uses_opus_model():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"folder": "AI", "source_type": "article", "title": "t", "summary": "s", "related": [], "tags": []}'
+        '{"folder": "AI", "source_type": "article", "title": "t", "summary": "- **Fact** · Article · s", "related": [], "tags": []}'
     )
     enrich_note("hi", VaultIndex(titles=[]), client, redo=True)
     kwargs = client.messages.create.call_args.kwargs
@@ -41,7 +41,7 @@ def test_enrich_redo_uses_opus_model():
 def test_enrich_invalid_source_type_defaults_to_other():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"folder": "AI", "source_type": "weird", "title": "t", "summary": "s", "related": [], "tags": []}'
+        '{"folder": "AI", "source_type": "weird", "title": "t", "summary": "- **Fact** · Article · s", "related": [], "tags": []}'
     )
     out = enrich_note("hi", VaultIndex(titles=[]), client)
     assert out.source_type == "other"
@@ -50,7 +50,7 @@ def test_enrich_invalid_source_type_defaults_to_other():
 def test_enrich_invalid_folder_defaults_to_other():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"folder": "Bogus", "source_type": "article", "title": "t", "summary": "s", "related": [], "tags": []}'
+        '{"folder": "Bogus", "source_type": "article", "title": "t", "summary": "- **Fact** · Article · s", "related": [], "tags": []}'
     )
     out = enrich_note("hi", VaultIndex(titles=[]), client, categories=("AI", "Crypto", "Other"))
     assert out.folder == "Other"
@@ -59,7 +59,7 @@ def test_enrich_invalid_folder_defaults_to_other():
 def test_enrich_missing_folder_defaults_to_other():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"title": "t", "summary": "s", "related": [], "tags": []}'
+        '{"title": "t", "summary": "- **Fact** · Article · s", "related": [], "tags": []}'
     )
     out = enrich_note("hi", VaultIndex(titles=[]), client)
     assert out.folder == "Other"
@@ -68,7 +68,7 @@ def test_enrich_missing_folder_defaults_to_other():
 def test_enrich_system_prompt_lists_categories():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"folder": "AI", "source_type": "article", "title": "t", "summary": "s", "related": [], "tags": []}'
+        '{"folder": "AI", "source_type": "article", "title": "t", "summary": "- **Fact** · Article · s", "related": [], "tags": []}'
     )
     enrich_note(
         "hi",
@@ -87,7 +87,7 @@ def test_enrich_system_prompt_lists_categories():
 def test_enrich_includes_fetched_content_in_prompt():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"title": "x", "summary": "y", "related": [], "tags": []}'
+        '{"title": "x", "summary": "- **Fact** · Article · y", "related": [], "tags": []}'
     )
     enrich_note(
         "https://x.com/foo/123",
@@ -104,7 +104,7 @@ def test_enrich_includes_fetched_content_in_prompt():
 def test_enrich_warns_when_url_present_but_unfetched():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"title": "x", "summary": "y", "related": [], "tags": []}'
+        '{"title": "x", "summary": "- **Fact** · Article · y", "related": [], "tags": []}'
     )
     enrich_note(
         "https://x.com/foo/123",
@@ -120,7 +120,7 @@ def test_enrich_warns_when_url_present_but_unfetched():
 def test_enrich_uses_prompt_cache_on_index():
     client = MagicMock()
     client.messages.create.return_value = _fake_response(
-        '{"title": "t", "summary": "s", "related": [], "tags": []}'
+        '{"title": "t", "summary": "- **Fact** · Article · s", "related": [], "tags": []}'
     )
     enrich_note("hi", VaultIndex(titles=["X"], tags=["t"]), client)
     system = client.messages.create.call_args.kwargs["system"]
@@ -155,7 +155,7 @@ def test_enrich_retries_once_on_transient_error(monkeypatch):
         RuntimeError("transient"),
         _fake_response(
             '{"folder": "AI", "source_type": "article", "title": "Real Title", '
-            '"summary": "real summary", "related": [], "tags": []}'
+            '"summary": "- **Fact** · Article · real summary", "related": [], "tags": []}'
         ),
     ]
     out = enrich_note("https://example.com/ai-thing", VaultIndex(titles=[]), client)
