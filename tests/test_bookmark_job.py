@@ -3,11 +3,12 @@ import json
 import socket
 import tempfile
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from engram import bookmark_alerts as alerts
 from engram import bookmark_job as job
 from engram import bookmarks, bot, recovery, x_auth
 from engram.config import Config
@@ -18,7 +19,7 @@ from tests.test_embeddings import StubEmbedder
 KEY = URL.rsplit("/", 1)[-1]
 ROW = {
     "id": KEY,
-    "text": "First…",
+    "text": "First.",
     "author_id": "7",
     "created_at": "2026-12-31T12:00:00Z",
 }
@@ -32,6 +33,7 @@ def setup(tmp_path: Path, monkeypatch):
     (vault / "index.md").touch()
     store = tmp_path / "queue"
     store.mkdir()
+    monkeypatch.setenv("ENGRAM_STATE_DIR", str(tmp_path / "state"))
     review = Mock(
         return_value=json.dumps(
             {
@@ -54,9 +56,13 @@ def feed(*rows: dict, protected: bool = False, calls=None) -> httpx.Client:
             assert "expansions" not in req.url.params
             return httpx.Response(
                 200,
-                json={"data": list(rows[:1]), "meta": {"result_count": int(bool(rows))}},
+                json={
+                    "data": list(rows[:1]),
+                    "meta": {"result_count": int(bool(rows))},
+                },
             )
         assert req.url.params["expansions"] == "author_id"
+        assert "note_tweet" in req.url.params["tweet.fields"]
         assert "protected" in req.url.params["user.fields"]
         return httpx.Response(
             200,
@@ -84,7 +90,7 @@ def test_cloud_replay_preserves_text_and_never_overwrites(setup):
         assert result["new"] == 1
         assert "Orchids in winter." in review.call_args.args[1]
         p = vault / "Reading" / f"X bookmark {KEY}.md"
-        assert "coverage: preview" in p.read_text()
+        assert "coverage: post" in p.read_text()
         assert ITEM["application"] in p.read_text()
         index = SemanticIndex(vault, None, db_path=store / "local.db")
         index.refresh_passages()
@@ -103,10 +109,12 @@ def test_do_not_publish_private_or_unverified_authors(setup):
     vault, store, review = setup
     with feed(ROW, protected=True) as client:
         result = bookmarks.collect(client, "42", set(), store, public_only=True)
-        assert result["protected"] == 1 and not result["queued"]
-    with feed(ROW | {"author_id": "8"}) as client, pytest.raises(ValueError):
+        assert result["protected"] == 1 and result["queued"] == 1
+    with feed(ROW | {"id": "123", "author_id": "8"}) as client:
         bookmarks.collect(client, "42", set(), store, public_only=True)
-    assert not job.drain(vault, store, Mock())["new"]
+    assert job.drain(vault, store, Mock())["held"] == 2
+    assert len(list((vault / alerts.FOLDER).glob("*.md"))) == 2
+    assert not list((vault / "Reading").iterdir())
     review.assert_not_called()
 
 
@@ -205,8 +213,119 @@ def test_unsafe_content_never_published(setup):
     review.return_value = json.dumps({"safe": False})
     assert job.drain(vault, store, Mock())["held"] == 1
     assert not list(vault.rglob("X bookmark*.md"))
+    assert (vault / alerts.FOLDER / alerts.filename(KEY)).is_file()
     assert not job.drain(vault, store, Mock())["new"]
     review.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"text": "Missing half…"},
+        {"text": "https://t.co/placeholder"},
+        {"article": {"title": "Excerpt", "preview_text": "Only part."}},
+        {"possibly_sensitive": True},
+        {"text": ""},
+        {"text": "word " * 55 + "the"},
+    ],
+)
+def test_incomplete_and_flagged_posts_stay_private(setup, extra, monkeypatch):
+    vault, store, review = setup
+    notify = Mock()
+    monkeypatch.setattr(job, "notify_index", notify)
+    with feed(ROW | extra) as client:
+        bookmarks.collect(client, "42", set(), store, public_only=True)
+    assert job.drain(vault, store, Mock())["held"] == 1
+    path = vault / alerts.FOLDER / alerts.filename(KEY)
+    assert path.is_file() and path.stat().st_mode & 0o077 == 0
+    assert KEY in path.read_text() and "private" in path.read_text().lower()
+    assert KEY not in bookmarks.known(vault)
+    assert not list((vault / "Reading").iterdir())
+    index = SemanticIndex(vault, StubEmbedder(), db_path=store / "test.db")
+    index.refresh()
+    assert path not in index._paths and not index.search_passages(KEY)
+    review.assert_not_called()
+    notify.assert_not_called()
+
+
+async def test_recover_held_once_and_retry_generic_alert(setup):
+    vault, store, review = setup
+    state = store.parent / "state"
+    secret = "Sensitive words\n```\n![[private]]"
+    with feed(ROW | {"note_tweet": {"text": secret}}) as client:
+        bookmarks.collect(client, "42", set(), store, public_only=True)
+    receipt = store / f"{KEY}.done"
+    receipt.write_bytes(b"held")
+    assert job.drain(vault, store, Mock())["held"] == 1
+    note = vault / alerts.FOLDER / alerts.filename(KEY)
+    assert secret in note.read_text()
+    assert receipt.read_bytes() == b"review"
+    note.write_text(note.read_text() + "Manual edit")
+    assert not job.drain(vault, store, Mock())["held"]
+    assert note.read_text().endswith("Manual edit")
+    review.assert_not_called()
+    tg = Mock(send_message=AsyncMock(side_effect=RuntimeError("offline")))
+    with pytest.raises(ValueError):
+        await alerts.deliver(state, {42, 43}, tg)
+    tg.send_message.assert_not_called()
+    with pytest.raises(RuntimeError):
+        await alerts.deliver(state, {42}, tg)
+    tg.send_message.side_effect = None
+    tg.send_message.return_value = Mock(message_id=99)
+    await alerts.deliver(state, {42}, tg)
+    await alerts.deliver(state, {42}, tg)
+    assert tg.send_message.await_count == 2
+    args = tg.send_message.await_args.kwargs
+    assert args["chat_id"] == 42 and args["protect_content"]
+    assert alerts.filename(KEY) in args["text"]
+    for part in ("Sensitive", "x.com", KEY):
+        assert part not in args["text"]
+
+
+def test_interrupted_private_write_preserves_hold(setup, monkeypatch):
+    vault, store, review = setup
+    with feed(ROW) as client:
+        bookmarks.collect(client, "42", set(), store, public_only=True)
+    review.return_value = json.dumps({"safe": False})
+    with monkeypatch.context() as ctx:
+        ctx.setattr(alerts, "enqueue", Mock(side_effect=OSError()))
+        assert job.drain(vault, store, Mock())["failed"] == 1
+    assert (store / f"{KEY}.done").read_bytes() == b"held"
+    assert job.drain(vault, store, Mock())["held"] == 1
+    assert len(list((vault / alerts.FOLDER).glob("*.md"))) == 1
+    review.assert_called_once()
+
+
+def test_partial_response_keeps_returned_posts_and_retry_cursor(setup):
+    vault, store, review = setup
+    data = {
+        "data": [ROW],
+        "errors": [{"title": "Missing author"}],
+        "meta": {"result_count": 1, "next_token": "skip"},
+    }
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=data))
+    with httpx.Client(transport=transport) as client, pytest.raises(ValueError):
+        bookmarks.collect(client, "42", set(), store, public_only=True)
+    assert not (store / "cursor.json").exists()
+    assert job.drain(vault, store, Mock())["held"] == 1
+    review.assert_not_called()
+
+
+def test_review_does_not_overwrite_or_follow_links(setup):
+    vault, store, _ = setup
+    folder = vault / alerts.FOLDER
+    folder.mkdir(parents=True)
+    note = folder / alerts.filename(KEY)
+    note.write_text("Manual note")
+    with feed(ROW, protected=True) as client:
+        bookmarks.collect(client, "42", set(), store, public_only=True)
+    assert job.drain(vault, store, Mock())["failed"] == 1
+    assert note.read_text() == "Manual note"
+    note.unlink()
+    note.symlink_to(vault / "index.md")
+    with pytest.raises(alerts.Conflict):
+        alerts.save(vault, store, KEY, "Review", "Private", "today")
+    assert not (store / f"{KEY}.done").exists()
 
 
 def test_cloud_credentials_are_scoped(tmp_path: Path, monkeypatch):
@@ -320,6 +439,8 @@ def test_failed_review_backs_off_without_delaying_new_posts(polling, monkeypatch
     review.side_effect = None
     assert job.run(vault, store, Mock())["new"] == 1
     assert (store / "123.done").exists() and not (store / f"{KEY}.done").exists()
+    outbox = store.parent / "state" / alerts.OUTBOX
+    assert len(list(outbox.glob("delay-*.pending"))) == 1
 
 
 def test_no_second_runner_or_insecure_queue(setup):

@@ -36,3 +36,4 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ReadWritePaths=/var/lib/engram/x-bookmarks /var/lib/engram/2brain/Reading /var/lib/engram/2brain/Raw/Recovered
+ReadWritePaths="/var/lib/engram/2brain/Maintenance/Private X Review" /var/lib/engram/state/bookmark-alerts

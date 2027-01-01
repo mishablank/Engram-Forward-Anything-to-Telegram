@@ -121,17 +121,16 @@ def collect(
     for _ in range(4):
         params = {"max_results": page_size, "tweet.fields": "created_at,author_id,article"}
         if public_only:
+            params["tweet.fields"] += ",note_tweet,possibly_sensitive"
             params.update({"expansions": "author_id", "user.fields": "protected"})
         if token:
             params["pagination_token"] = token
         page = x_auth.request(client, f"users/{user}/bookmarks", params)
-        if page.get("errors") or "result_count" not in page.get("meta", {}):
+        if "result_count" not in page.get("meta", {}):
             raise ValueError(
                 "Incomplete bookmark response. Check X access before retrying."
             )
         rows = page.get("data", [])
-        if len(rows) != page["meta"]["result_count"]:
-            raise ValueError("Incomplete X page")
         authors = {
             u["id"]: u.get("protected")
             for u in page.get("includes", {}).get("users", [])
@@ -141,23 +140,21 @@ def collect(
             if not re.fullmatch(r"[0-9]{1,20}", key):
                 raise ValueError("Invalid X identifier")
             scanned += 1
-            run = run + 1 if key in ids else 0
             file = store / f"{key}.json"
+            run = run + 1 if key in ids or (public_only and file.is_file()) else 0
             if key not in ids and not file.exists():
-                if public_only:
-                    private = authors.get(row.get("author_id"))
-                    if private is True:
-                        protected += 1
-                        continue
-                    if private is not False:
-                        raise ValueError("Cannot verify X author visibility")
                 record = {"url": f"https://x.com/i/web/status/{key}", "post": row}
                 if public_only:
-                    record["public"] = True
+                    record["public"] = authors.get(row.get("author_id")) is False
+                    protected += int(not record["public"])
                 atomic_write(
                     file, json.dumps(record, ensure_ascii=False).encode(), None
                 )
                 queued += 1
+        # Preserve every returned post even if an expansion or another row failed.
+        # Keep the cursor on this page until X supplies a complete response.
+        if page.get("errors") or len(rows) != page["meta"]["result_count"]:
+            raise ValueError("Incomplete X page")
         token = page["meta"].get("next_token")
         if run >= 5 or not token:
             token = None

@@ -1589,8 +1589,15 @@ async def start_workers(state: BotState, tg: Bot) -> None:
         state.receipts.put_nowait(job["token"])
     state.workers = [asyncio.create_task(_capture_worker(state, tg)) for _ in range(3)]
     if state._state_dir and (state._state_dir / "cloud-ready.json").is_file():
+        from . import bookmark_alerts
+
         endpoint = state._state_dir / "bookmarks.sock"
         state.workers.append(asyncio.create_task(_bookmark_worker(state, endpoint)))
+        state.workers.append(
+            asyncio.create_task(
+                bookmark_alerts.worker(state._state_dir, state.config.allowed_user_ids, tg)
+            )
+        )
     if os.environ.get("ENGRAM_RESPONSE_SHEET"):
         from .forms import poll
 
